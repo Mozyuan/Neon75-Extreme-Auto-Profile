@@ -40,7 +40,7 @@
 
 ## 使用
 
-1. 下载 Release 里的 `Neon75-Extreme-Auto-Profile.exe`，放到一个固定目录（比如 `D:\Tools\Neon75-Extreme-Auto-Profile\`）
+1. 下载 Release 里的 `Neon75-Extreme-Auto-Profile-v1.1.zip`，解压到一个固定目录（比如 `D:\Tools\Neon75-Extreme-Auto-Profile\`）——里面就是 exe 加一份使用说明
 2. 双击运行，右下角出现托盘图标
 3. 右键图标 →「设置…」，把要自动切的程序加进列表并指定板载档
 4. 需要开机自启就在设置里勾上
