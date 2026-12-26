@@ -161,7 +161,6 @@ namespace Neon75ExtremeAutoProfile
             sb.AppendLine("# 0 = 板载配置1，1 = 板载配置2，2 = 板载配置3，-1 = 不切换");
             sb.AppendLine("# 行格式：进程名=板载编号|显示名称");
             sb.AppendLine("default=" + DefaultProfile);
-            sb.AppendLine("pauseonmanual=" + (PauseOnManual ? "1" : "0"));
             sb.AppendLine("sidelight=" + (SideLight ? "1" : "0"));
             sb.AppendLine("sidebright=" + SideBrightness);
             for (int i = 0; i < 4; i++)

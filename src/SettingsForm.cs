@@ -21,7 +21,6 @@ namespace Neon75ExtremeAutoProfile
         private int _defaultProfile = -1;
         private readonly Settings _settings;
         private readonly List<AppEntry> _current;
-        private readonly CheckBox _chkPause;
         private readonly CheckBox _chkAutoStart;
         private readonly CheckBox _chkSideLight;
         private Color[] _sideColors;
@@ -55,8 +54,8 @@ namespace Neon75ExtremeAutoProfile
             Text = "霓虹超竞版 板载自动切换 · 设置";
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Bg;
-            ClientSize = new Size(800, 600);
-            MinimumSize = new Size(800, 540);
+            ClientSize = new Size(800, 566);
+            MinimumSize = new Size(800, 506);
             Font = new Font("Microsoft YaHei UI", 9f);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
             catch { Icon = SystemIcons.Application; }
@@ -141,14 +140,14 @@ namespace Neon75ExtremeAutoProfile
 
             Panel bottom = new Panel();
             bottom.Dock = DockStyle.Bottom;
-            bottom.Height = 202;
+            bottom.Height = 168;
             bottom.BackColor = Theme.Card;
             bottom.Paint += delegate(object s, PaintEventArgs pe)
             {
                 using (Pen p = new Pen(Theme.Border)) pe.Graphics.DrawLine(p, 0, 0, bottom.Width, 0);
                 // 设置项和底部操作之间拉一条淡线：保存/取消是“结束编辑”，不是又一个设置项
                 using (Pen p2 = new Pen(Color.FromArgb(229, 231, 237)))
-                    pe.Graphics.DrawLine(p2, UiScale.S(20), UiScale.S(150), bottom.Width - UiScale.S(20), UiScale.S(150));
+                    pe.Graphics.DrawLine(p2, UiScale.S(20), UiScale.S(116), bottom.Width - UiScale.S(20), UiScale.S(116));
             };
 
             Label defLabel = new Label();
@@ -229,22 +228,16 @@ namespace Neon75ExtremeAutoProfile
 
             // 底栏：
             //   1 默认档
-            //   2 三个开关竖着排在左列（暂停 / 侧灯 + 颜色 / 开机自启），右列是两个“打开…”
-            //   3 保存 / 取消
+            //   2 两个开关竖着排在左列（侧灯 + 颜色 / 开机自启），右列是两个“打开…”
+            //     「在官方驱动里手动改档后暂停」已经不是选项了：它固定生效，
+            //     否则你在驱动里改完切回桌面，会被回退档按 default 抢回去。
             const int RIGHT = 780;   // 设计宽度 800 减去右边距 20
-
-            _chkPause = new CheckBox();
-            _chkPause.Text = "在官方驱动里手动改档后，自动暂停切换";
-            _chkPause.AutoSize = true;
-            _chkPause.ForeColor = Theme.Text;
-            _chkPause.Location = new Point(20, 62);
-            _chkPause.Checked = settings.PauseOnManual;
 
             _chkSideLight = new CheckBox();
             _chkSideLight.Text = "切换档位时，用侧灯颜色显示当前板载";
             _chkSideLight.AutoSize = true;
             _chkSideLight.ForeColor = Theme.Text;
-            _chkSideLight.Location = new Point(20, 90);
+            _chkSideLight.Location = new Point(20, 56);
             _chkSideLight.Checked = settings.SideLight;
 
             _sideColors = new Color[4];
@@ -254,7 +247,7 @@ namespace Neon75ExtremeAutoProfile
             _chkAutoStart.Text = "开机时自动启动";
             _chkAutoStart.AutoSize = true;
             _chkAutoStart.ForeColor = Theme.Text;
-            _chkAutoStart.Location = new Point(20, 118);
+            _chkAutoStart.Location = new Point(20, 84);
             _chkAutoStart.Checked = autoStart;
 
             // 这一排本来全是文字，塞个按钮会显得又重又难对齐：颜色入口做成文字链接
@@ -265,7 +258,7 @@ namespace Neon75ExtremeAutoProfile
             lnkColor.BackColor = Theme.Card;
             lnkColor.Font = new Font(Font, FontStyle.Underline);
             lnkColor.Cursor = Cursors.Hand;
-            lnkColor.Location = new Point(20 + PrefW(_chkSideLight) + 14, 91);
+            lnkColor.Location = new Point(20 + PrefW(_chkSideLight) + 14, 57);
             lnkColor.MouseEnter += delegate { lnkColor.ForeColor = Theme.AccentDark; };
             lnkColor.MouseLeave += delegate { lnkColor.ForeColor = Theme.Accent; };
             lnkColor.Click += delegate
@@ -282,20 +275,19 @@ namespace Neon75ExtremeAutoProfile
             FlatButton btnOk = new FlatButton();
             btnOk.Text = "保存";
             btnOk.Primary = true;
-            btnOk.Location = new Point(RIGHT - 88 - 8 - 90, 158);
+            btnOk.Location = new Point(RIGHT - 88 - 8 - 90, 124);
             btnOk.Size = new Size(90, 34);
             btnOk.DialogResult = DialogResult.OK;
             btnOk.Click += delegate { Collect(); };
 
             FlatButton btnCancel = new FlatButton();
             btnCancel.Text = "取消";
-            btnCancel.Location = new Point(RIGHT - 88, 158);
+            btnCancel.Location = new Point(RIGHT - 88, 124);
             btnCancel.Size = new Size(88, 34);
             btnCancel.DialogResult = DialogResult.Cancel;
 
             bottom.Controls.Add(defLabel);
             bottom.Controls.Add(_defaultBox);
-            bottom.Controls.Add(_chkPause);
             bottom.Controls.Add(_chkAutoStart);
             bottom.Controls.Add(_chkSideLight);
             bottom.Controls.Add(lnkColor);
@@ -380,8 +372,8 @@ namespace Neon75ExtremeAutoProfile
 
             // 高分屏下把整体几何放大（字体本来就按 DPI 渲染，这里只放大框）
             UiScale.Apply(this);
-            ClientSize = new Size(UiScale.S(800), UiScale.S(600));
-            MinimumSize = new Size(UiScale.S(800), UiScale.S(540));
+            ClientSize = new Size(UiScale.S(800), UiScale.S(566));
+            MinimumSize = new Size(UiScale.S(800), UiScale.S(506));
 
             // 顶栏跟着真实状态走：键盘开关机后不用把窗口关掉重开
             if (status != null)
@@ -469,7 +461,7 @@ namespace Neon75ExtremeAutoProfile
             {
                 Settings s = new Settings();
                 s.DefaultProfile = _defaultProfile;
-                s.PauseOnManual = _chkPause.Checked;
+                s.PauseOnManual = true;
                 s.SideLight = _chkSideLight.Checked;
                 s.SideColors = _sideColors;
                 s.SideBrightness = _sideBrightness;

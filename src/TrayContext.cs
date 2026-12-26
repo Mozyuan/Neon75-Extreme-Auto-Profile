@@ -43,11 +43,21 @@ namespace Neon75ExtremeAutoProfile
 
         // “现在谁在管档位”只用一个字段回答，不再用 一个 bool + 一个字符串 拼。
         // Auto = 自动切换在工作；其余三种都是暂停，区别只在于为什么停的。
-        private enum RunState { Auto, PausedManual, PausedByUser, PausedExternal }
+        private enum RunState { Auto, PausedManual, PausedByUser, PausedExternal, PausedBusy }
         private RunState _state = RunState.Auto;
         private bool Enabled { get { return _state == RunState.Auto; } }
 
         private bool _devicePresent = true;
+        // 官方驱动（VGN VHUB）在前台时先完全让路，让用户在驱动里安稳改板载
+        private bool _driverFront;
+        // 让路截止时刻：驱动窗口一出现就往后推 10 秒，避免它自己的焦点抖动把让路打断
+        private long _yieldUntil;
+        // 连续读不到键盘的次数：攒够了就认定设备被别人占着，主动暂停
+        private int _readFailStreak;
+        // 浏览器里开着网页版驱动（Web HUB）的标签页
+        private bool _webDriverOpen;
+        // 官方升级/校准工具（ry_upgrade 等）在跑：刷机或磁轴校准期间它要独占设备
+        private bool _upgraderRunning;
         private int _applied = int.MinValue;
         private int _actual = -1;
         private int _pollCount;
@@ -111,6 +121,16 @@ namespace Neon75ExtremeAutoProfile
 
             ToolStripMenuItem settingsItem = MakeItem("设置…");
             settingsItem.Click += delegate { Log("托盘菜单：打开设置"); ShowSettings(); };
+
+            // 官方驱动的网页版：桌面版适配不了的型号/system 上用它改板载。
+            // 放这里当个快捷入口，顺便省得每次去翻书签。
+            ToolStripMenuItem webHubItem = MakeItem("打开网页版驱动");
+            webHubItem.Click += delegate
+            {
+                Log("托盘菜单：打开网页版驱动");
+                try { Process.Start("https://drive.vgnlab.com.cn/#/"); }
+                catch (Exception ex) { Log("打开网页版驱动失败：" + ex.Message); }
+            };
 
             ToolStripMenuItem bindItem = MakeItem("把当前程序绑定到…");
             ToolStripMenuItem bind1 = MakeItem("板载配置1");
@@ -195,10 +215,13 @@ namespace Neon75ExtremeAutoProfile
             menu.Items.Add(bindItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(settingsItem);
+            menu.Items.Add(webHubItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(quit);
             menu.Opening += delegate
             {
+                // 暂停时不做周期读档，显示可能已经过时；弹出菜单这一下补读一次
+                if (!Enabled && !_readBusy && !_readPending) StartRead(false);
                 // 注意：这里不能碰 NotifyIcon.Text，否则菜单会留在屏幕上但收不到鼠标
                 RefreshPauseItem(pauseItem);
                 try { _statusItem.Text = MenuStatusText(); } catch { }
@@ -619,6 +642,8 @@ namespace Neon75ExtremeAutoProfile
             if (Enabled) return;
             _state = RunState.Auto;
             _applied = int.MinValue;
+            _sideApplied = int.MinValue;   // 恢复后灯要按当前档重写一次
+            _readFailStreak = 0;
             _lastProc = "";
             _candProc = "";
             _candTarget = int.MinValue;
@@ -633,6 +658,7 @@ namespace Neon75ExtremeAutoProfile
             {
                 case RunState.PausedManual: return "手动切换";
                 case RunState.PausedExternal: return "检测到手动切换";
+                case RunState.PausedBusy: return "设备被其它程序占用";
                 // 自己在菜单里按的暂停不需要解释原因，菜单项写「继续自动切换」就够清楚
                 default: return "";
             }
@@ -744,6 +770,8 @@ namespace Neon75ExtremeAutoProfile
             try { link = _kb.IsWireless ? "2.4G" : "有线"; } catch { }
 
             if (!_devicePresent) return "未连接键盘";
+            if (_webDriverOpen) return "网页版驱动开着 · 已让路" + (link.Length > 0 ? " · " + link : "");
+            if (_driverFront) return "官方驱动操作中 · 已让路" + (link.Length > 0 ? " · " + link : "");
             if (!_kbAwake) return "键盘不在线" + (link.Length > 0 ? " · " + link : "");
             if (_readFailNoted && _actual < 0) return "键盘未响应";
 
@@ -757,13 +785,17 @@ namespace Neon75ExtremeAutoProfile
                 return head + " · 已暂停" + (string.IsNullOrEmpty(why) ? "" : "（" + why + "）");
             }
             if (cur < 0) return head;
+            // “手动”说的是这一档怎么来的，不是说工具停了：没暂停时它照样按前台规则切档。
+            // 以前这里只写“手动”，跟“已暂停”混着看，会以为是两种运行模式，实际是一个模式一个来源。
             bool manual = (_applied >= 0 && _actual >= 0 && _actual != _applied);
-            return head + (manual ? " · 手动" : " · 自动");
+            return head + " · 自动" + (manual ? "（这一档是你手动改的）" : "");
         }
 
         private string StateText()
         {
             if (!_devicePresent) return "未连接键盘";
+            if (_webDriverOpen) return "网页版驱动开着，暂时让路（不读不写，随便改）";
+            if (_driverFront) return "官方驱动在前台，暂时让路（不读不写，随便改）";
             if (!_kbAwake) return "键盘不在线（可能已关机或休眠）";
             if (_readFailNoted && _actual < 0) return "键盘未响应（可能已关机或休眠）";
             if (!Enabled)
@@ -779,7 +811,7 @@ namespace Neon75ExtremeAutoProfile
             string tail = "";
             // 只有“程序自己切过一档、设备读数又不是那一档”才算手动。
             // 刚启动时 _applied 还没有值（int.MinValue），不能因此标成手动。
-            if (_applied >= 0 && _actual >= 0 && _actual != _applied) tail = " · 手动";
+            if (_applied >= 0 && _actual >= 0 && _actual != _applied) tail = " · 你手动改的";
             else
             {
                 string name = DisplayNameFor(_lastProc);
@@ -912,37 +944,112 @@ namespace Neon75ExtremeAutoProfile
             catch { }
         }
 
-        private static string ForegroundProcessName()
+        // 前台进程名查询有缓存：同一个窗口进程名不变，pid 没变就直接返回。
+        // Process.GetProcessById 一次要 3ms 左右，400ms 一调就是几十分之一的 CPU，不值得。
+        private int _fgPid = -1;
+        private string _fgPidName;
+
+        private string ForegroundProcessName()
         {
             IntPtr h = Native.GetForegroundWindow();
             if (h == IntPtr.Zero) return null;
             int pid;
             Native.GetWindowThreadProcessId(h, out pid);
             if (pid <= 0) return null;
+            if (pid == _fgPid && _fgPidName != null) return _fgPidName;
             try
             {
                 Process p = Process.GetProcessById(pid);
-                return Settings.NormalizeExe(p.ProcessName);
+                string name = Settings.NormalizeExe(p.ProcessName);
+                _fgPid = pid;
+                _fgPidName = name;
+                return name;
             }
             catch { return null; }
         }
 
         private void OnTick(object sender, EventArgs e)
         {
+            ReloadIfChanged();
+
+            string proc = ForegroundProcessName();
+
+            // 网页版驱动（Web HUB）：跑在浏览器里，进程名不是 vhub，前台判断抓不到；但它开着那个
+            // 标签页就一直拴着设备。所以每 2 秒扫一次浏览器窗口标题，命中就续让路。
+            if (_pollCount % 5 == 1)
+            {
+                bool wasWeb = _webDriverOpen;
+                _webDriverOpen = BrowserDriverOpen();
+                if (_webDriverOpen != wasWeb)
+                {
+                    Log(_webDriverOpen ? "网页版驱动（Web HUB）在浏览器里开着，先不碰键盘"
+                                       : "网页版驱动的标签页不见了，等让路结束再接手");
+                    UpdateTip();
+                }
+            }
+            // 窗口标题只反映当前活动标签，切到别的标签就看不见了；所以命中后让路时间给长一点，
+            // 免得他切个标签回来又被抢。关掉标签后最多两分钟恢复。
+            if (_webDriverOpen) _yieldUntil = Clock.ElapsedMilliseconds + 120000;
+
+            // 官方升级/校准工具（ry_upgrade 等）在跑时同样撒手：刷固件、磁轴行程校准、配对接收器
+            // 都要独占设备，我们插一次读写就可能让它报“数据错误”。它自己的检查也要求先关掉
+            // 驱动和别的 RY 工具——我们就算“别的 RY 工具”。
+            // 用进程存在判断而不是前台：刷机中途切窗口看进度很正常，那时前台已经不是它了。
+            if (_pollCount % 5 == 3)
+            {
+                bool wasUp = _upgraderRunning;
+                _upgraderRunning = UpgraderRunning();
+                if (_upgraderRunning != wasUp)
+                {
+                    Log(_upgraderRunning
+                        ? "官方升级/校准工具在跑，先不碰键盘"
+                        : "官方升级/校准工具关掉了，等让路结束再接手");
+                    UpdateTip();
+                }
+            }
+            if (_upgraderRunning) _yieldUntil = Clock.ElapsedMilliseconds + 120000;
+
+            // 官方驱动拿到前台就彻底让路：用户在驱动里改板载时，我们插一次读都可能把它挤掉；
+            // 而一旦读档，下面的回退规则又会按 default 把他刚改的值覆盖回去。
+            // 用 10 秒宽限而不是逐帧判断：VHUB 是 Electron，焦点会在它自己的多进程之间跳，
+            // 逐帧判断会在“让出→恢复”之间来回抖，每抖一次就插一次读，等于没让。
+            if (IsDriverTool(proc)) _yieldUntil = Clock.ElapsedMilliseconds + 10000;
+            if (Clock.ElapsedMilliseconds < _yieldUntil)
+            {
+                if (!_driverFront)
+                {
+                    _driverFront = true;
+                    Log(_upgraderRunning ? "官方升级工具在跑，先不碰键盘" : "官方驱动在前台，先不碰键盘");
+                    UpdateTip();
+                }
+                // 连句柄一起放掉：有些驱动要独占设备，光是不读写也可能被挡
+                if (!_readBusy)
+                {
+                    try { if (_kb.IsOpen) _kb.Close(); } catch { }
+                }
+                return;
+            }
+            if (_driverFront)
+            {
+                _driverFront = false;
+                Log("官方驱动让出前台，恢复自动切换");
+                UpdateTip();
+            }
+
             // 补写挂起的切档（即使是暂停状态，用户手动点的那次也要完成）
             if (_pendingApply >= 0 && !_readBusy) ApplyProfile(_pendingApply, _pendingByUser);
 
-            ReloadIfChanged();
-
-            // 读档：正常每 5 次（约 2 秒）读一次；写完之后的复核、读数变化后的二次确认
-            // 会各自插一次单独的读取。暂停时也照读，否则灯和图标会冻在暂停前那一刻。
+            // 读档：自动状态下每 5 次（约 2 秒）读一次；写完之后的复核、读数变化后的二次确认
+            // 会各自插一次单独的读取。
+            // 暂停状态下一律不主动读：官方驱动改板载要独占设备，我们每 2 秒插一次读会把它挤掉，
+            // 表现出来就是“驱动里点不动”。暂停时只在托盘菜单弹出那一下补读一次。
             _pollCount++;
             if (_readSkip > 0) _readSkip--;
             if (!_readBusy && !_readPending)
             {
                 if (_verifyFor >= 0 && Clock.ElapsedMilliseconds >= _verifyAt) StartRead(true);
                 else if (_confirming && Clock.ElapsedMilliseconds >= _confirmAt) StartRead(false);
-                else if (_pollCount % 5 == 0 && _readSkip <= 0) StartRead(false);
+                else if ((Enabled || _state == RunState.PausedBusy) && _pollCount % 5 == 0 && _readSkip <= 0) StartRead(false);
             }
 
             if (_readPending)
@@ -951,8 +1058,9 @@ namespace Neon75ExtremeAutoProfile
                 HandleRead(_readResult, _readPresent, _readIsConfirm);
             }
 
-            // 上次写侧灯没成功（设备正好在忙）时，这里自己重试，直到灯和档位对上
-            if (_devicePresent && _actual >= 0 && _sideApplied != _actual) SyncSideLight(_actual);
+            // 上次写侧灯没成功（设备正好在忙）时，这里自己重试，直到灯和档位对上。
+            // 暂停时也不碰：灯归官方驱动管，连写都不写。
+            if (Enabled && _devicePresent && _actual >= 0 && _sideApplied != _actual) SyncSideLight(_actual);
 
             if (!Enabled) return;
 
@@ -969,7 +1077,6 @@ namespace Neon75ExtremeAutoProfile
                 if (!WriteProfile(_applied)) Log("重写失败，稍后再试");
             }
 
-            string proc = ForegroundProcessName();
             if (proc == null) return;
             if (proc == SelfExe) return;
 
@@ -1011,6 +1118,85 @@ namespace Neon75ExtremeAutoProfile
                 if (string.Equals(_settings.Apps[i].Exe, exe, StringComparison.OrdinalIgnoreCase)) return true;
             }
             return false;
+        }
+
+        // 官方驱动自己的窗口：VGN VHUB（Electron 应用，进程名带 vhub，多实例）。
+        // 它在前台说明用户正在改板载，我们一律不动作。
+        private static bool IsDriverTool(string exe)
+        {
+            if (string.IsNullOrEmpty(exe)) return false;
+            if (exe.IndexOf("vhub", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            // 官方升级/校准工具（容圆 RY 方案）：刷固件、磁轴行程校准、配对接收器都走同一套 vendor 通道
+            if (exe.IndexOf("ry_upgrade", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (exe.IndexOf("ry upgrade", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (exe.IndexOf("iot-driver", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        // 官方升级工具不一定一直在前台（刷机中途切窗口很正常），所以按进程在不在判断。
+        // GetProcessesByName 只比对进程名，开销远小于遍历所有窗口，两秒一次可以忽略。
+        private static bool ProcRunning(string name)
+        {
+            Process[] ps = null;
+            try
+            {
+                ps = Process.GetProcessesByName(name);
+                return ps.Length > 0;
+            }
+            catch { return false; }
+            finally
+            {
+                if (ps != null)
+                {
+                    for (int i = 0; i < ps.Length; i++) ps[i].Dispose();
+                }
+            }
+        }
+
+        // 升级工具自己也要求先关掉驱动和别的 RY 工具：它在跑的时候我们一律撒手
+        private static bool UpgraderRunning()
+        {
+            return ProcRunning("ry_upgrade") || ProcRunning("iot-driver");
+        }
+
+        // 网页版驱动（Web HUB）没有自己的进程，只能看浏览器窗口标题：页面上写着 "V HUB"。
+        // 标签页最小化或不在前台也算——只要它还开着，WebHID 那个句柄就一直攥着设备。
+        private static bool BrowserDriverOpen()
+        {
+            bool hit = false;
+            try
+            {
+                Native.EnumWindows(delegate(IntPtr h, IntPtr l)
+                {
+                    int len = Native.GetWindowTextLength(h);
+                    if (len <= 0) return true;
+                    System.Text.StringBuilder sb = new System.Text.StringBuilder(len + 2);
+                    Native.GetWindowText(h, sb, sb.Capacity);
+                    // 去掉空格再比：网页驱动的标签标题实测是 "VGN HUB - 个人 - Microsoft Edge"，
+                    // 桌面版窗口叫 "VGN VHUB"，所以两种写法都要认
+                    string t = sb.ToString();
+                    for (int i = t.Length - 1; i >= 0; i--)
+                    {
+                        if (t[i] == ' ' || t[i] == '-' || t[i] == '_') t = t.Remove(i, 1);
+                    }
+                    bool titleHit = t.IndexOf("VHUB", StringComparison.OrdinalIgnoreCase) >= 0
+                                 || t.IndexOf("VGNHUB", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!titleHit) return true;
+
+                    // 排除桌面版客户端：它的进程名里就带 vhub，那条路由前台判断处理。
+                    // 剩下的都当浏览器（Chrome/Edge/豆包等），不写死名单，免得换个浏览器就漏。
+                    int pid;
+                    Native.GetWindowThreadProcessId(h, out pid);
+                    if (pid <= 0) return true;
+                    string pn = "";
+                    try { pn = Process.GetProcessById(pid).ProcessName.ToLowerInvariant(); } catch { return true; }
+                    if (pn.IndexOf("vhub") >= 0) return true;
+                    hit = true;
+                    return false;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return hit;
         }
 
         // 后台读档：不阻塞界面线程（键盘休眠时这一次可能要两秒）
@@ -1080,14 +1266,23 @@ namespace Neon75ExtremeAutoProfile
 
             if (actual < 0)
             {
-                // 收不到回包（常见于键盘关机/休眠）：退避约 5 秒再试，别一直空转
-                _readSkip = 12;
+                // 收不到回包（常见于键盘关机/休眠，也可能是官方驱动把设备占着）：
+                // 退避间隔从 5 秒逐步拉长，连续读不到就认定设备被别家占着，主动撒手。
+                _readFailStreak++;
+                _readSkip = (_state == RunState.PausedBusy) ? 75 : 12;
                 _confirming = false;
                 _verifyFor = -1;
                 if (!_readFailNoted)
                 {
                     _readFailNoted = true;
                     Log("没收到键盘响应（可能已关机或休眠），改为每 5 秒重试一次");
+                }
+                if (Enabled && _readFailStreak >= 3)
+                {
+                    Pause(RunState.PausedBusy, "读不到键盘，先撒手",
+                        "连着几次都读不到键盘，可能是官方驱动（含网页版驱动）正占着设备。自动切换已暂停，等设备空出来我会自己恢复。",
+                        "连续 " + _readFailStreak + " 次读不到键盘，可能被官方驱动/网页版驱动占用，已暂停自动切换");
+                    _readSkip = 75;   // 之后每 30 秒试探一次，能读了就自己恢复
                 }
                 if (_devicePresent && _actual != -1)
                 {
@@ -1097,10 +1292,15 @@ namespace Neon75ExtremeAutoProfile
                 return;
             }
             _readSkip = 0;
+            _readFailStreak = 0;
             if (_readFailNoted)
             {
                 _readFailNoted = false;
                 Log("键盘恢复响应");
+            }
+            if (_state == RunState.PausedBusy)
+            {
+                Resume("设备空出来了，自动切换继续");
             }
 
             // 2.4G 状态包第 5 字节：0 = 键盘在线，1 = 键盘休眠/未开机
@@ -1163,12 +1363,10 @@ namespace Neon75ExtremeAutoProfile
             if (manual)
             {
                 Log("检测到手动切换：当前板载" + (actual + 1));
-                if (_settings.PauseOnManual)
-                {
-                    Pause(RunState.PausedExternal, null, null,
-                        "检测到你手动改了档位，已按设置暂停自动切换");
-                    ShowBalloon("已暂停自动切换", "检测到你手动切换了板载。要继续自动切换：右键托盘 →「继续自动切换」。");
-                }
+                // 不再作为可选项：你在官方驱动（桌面版/网页版）里改过的档，程序一律不抢。
+                Pause(RunState.PausedExternal, null, null,
+                    "检测到你手动改了档位，已暂停自动切换");
+                ShowBalloon("已暂停自动切换", "检测到你手动切换了板载。要继续自动切换：右键托盘 →「继续自动切换」。");
             }
             _actual = actual;
             // 档位是你（或驱动、或程序）改的都不管，灯一律跟着真实档位走
