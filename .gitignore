@@ -1,0 +1,14 @@
+# 编译产物
+dist/
+*.exe
+*.pdb
+*.log
+
+# 运行时生成 / 个人配置
+settings.ini
+run.log
+
+# 编辑器
+.vs/
+*.user
+*.suo
