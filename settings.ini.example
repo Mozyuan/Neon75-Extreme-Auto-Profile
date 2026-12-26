@@ -3,7 +3,6 @@
 # 行格式：进程名=板载编号|显示名称
 # 下面这些是发给别人的默认值：什么都不做，等你配了规则才开始工作
 default=-1
-pauseonmanual=0
 sidelight=0
 sidecolor1=57,197,187
 sidecolor2=255,0,0
