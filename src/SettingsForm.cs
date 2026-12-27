@@ -229,8 +229,9 @@ namespace Neon75ExtremeAutoProfile
             // 底栏：
             //   1 默认档
             //   2 两个开关竖着排在左列（侧灯 + 颜色 / 开机自启），右列是两个“打开…”
-            //     「在官方驱动里手动改档后暂停」已经不是选项了：它固定生效，
-            //     否则你在驱动里改完切回桌面，会被回退档按 default 抢回去。
+            //     「在官方驱动里手动改档后暂停」这个开关已经去掉了，
+            //     因为驱动在前台时程序整体让路，驱动里怎么改都不会被抢，
+            //     也就不需要“改完再暂停”这层保险。
             const int RIGHT = 780;   // 设计宽度 800 减去右边距 20
 
             _chkSideLight = new CheckBox();
@@ -461,7 +462,6 @@ namespace Neon75ExtremeAutoProfile
             {
                 Settings s = new Settings();
                 s.DefaultProfile = _defaultProfile;
-                s.PauseOnManual = true;
                 s.SideLight = _chkSideLight.Checked;
                 s.SideColors = _sideColors;
                 s.SideBrightness = _sideBrightness;

@@ -29,11 +29,10 @@ namespace Neon75ExtremeAutoProfile
     internal sealed class Settings
     {
         public int DefaultProfile = -1;
-        public bool PauseOnManual = false;
         public bool SideLight = true;
-        // 侧灯亮度档（1 最暗 = 20%，5 最亮 = 100%）：侧灯命令自带的亮度字节
-        // 实测在 1~20 之间分不出档位，所以调暗是靠按比例缩 RGB 实现的
-        public int SideBrightness = 5;
+        // 侧灯亮度档 1~4（4 最亮）：直写侧灯命令自带的亮度字节，由固件按档渲染
+        // 超过 4 会被固件按最高档处理，所以上限就是 4
+        public int SideBrightness = 4;
 
         // 每档侧灯颜色，可在设置里自定义
         public Color[] SideColors = new Color[]
@@ -84,12 +83,6 @@ namespace Neon75ExtremeAutoProfile
                 string key = line.Substring(0, eq).Trim();
                 string val = line.Substring(eq + 1).Trim();
 
-                if (key.Equals("pauseonmanual", StringComparison.OrdinalIgnoreCase))
-                {
-                    s.PauseOnManual = (val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase));
-                    continue;
-                }
-
                 if (key.Equals("sidelight", StringComparison.OrdinalIgnoreCase))
                 {
                     s.SideLight = (val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase));
@@ -102,7 +95,7 @@ namespace Neon75ExtremeAutoProfile
                     if (int.TryParse(val, out b))
                     {
                         if (b < 1) b = 1;
-                        if (b > 5) b = 5;
+                        if (b > 4) b = 4;
                         s.SideBrightness = b;
                     }
                     continue;

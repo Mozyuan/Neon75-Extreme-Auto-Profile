@@ -32,7 +32,7 @@ namespace Neon75ExtremeAutoProfile
         public SideColorForm(Color[] current, int brightness, Action<Color, int> preview)
         {
             _preview = preview;
-            _brightness = brightness < 1 ? 1 : (brightness > 5 ? 5 : brightness);
+            _brightness = brightness < 1 ? 1 : (brightness > 4 ? 4 : brightness);
 
             Text = "侧灯颜色（板载1-4）";
             Font = new Font("Microsoft YaHei UI", 9f);
@@ -42,7 +42,7 @@ namespace Neon75ExtremeAutoProfile
             MinimizeBox = false;
             ShowInTaskbar = false;
             BackColor = Theme.Bg;
-            ClientSize = new Size(UiScale.S(392), UiScale.S(262));
+            ClientSize = new Size(UiScale.S(392), UiScale.S(306));
 
             for (int i = 0; i < 4; i++) _colors[i] = (current != null && current.Length > i) ? current[i] : Color.White;
 
@@ -98,19 +98,43 @@ namespace Neon75ExtremeAutoProfile
                 Controls.Add(test);
             }
 
-            // 亮度不做控件：这条灯效命令没有可用的亮度档（固件里只有 0 会压灭，
-            // 1~20 之间看不出差别），按颜色比例压暗又等于"换更暗的颜色"，驱动里本来就能做。
-            // 真正的亮度档在配置包里（[42]），走的是另一条命令，这里不掺假。
+            // 亮度档在下方单独一行，1 最暗 4 最亮，改了立刻试灯
+
+            // 亮度档：直写固件自带的亮度字节（1 最暗 ~ 4 最亮），不是按颜色比例压暗
+            Label blb = new Label();
+            blb.Text = "侧灯亮度";
+            blb.AutoSize = true;
+            blb.ForeColor = Theme.Text;
+            blb.Location = new Point(UiScale.S(18), UiScale.S(228));
+            Controls.Add(blb);
+
+            for (int i = 0; i < 4; i++)
+            {
+                int lv = i + 1;
+                RadioButton rb = new RadioButton();
+                rb.Text = lv == 4 ? "4 最亮" : lv.ToString();
+                rb.AutoSize = true;
+                rb.ForeColor = Theme.Text;
+                rb.Location = new Point(UiScale.S(110 + i * 58), UiScale.S(224));
+                rb.Checked = (_brightness == lv);
+                rb.CheckedChanged += delegate
+                {
+                    if (!rb.Checked) return;
+                    _brightness = lv;
+                    Preview(-1, true);
+                };
+                Controls.Add(rb);
+            }
 
             FlatButton ok = new FlatButton();
             ok.Text = "确定";
             ok.Primary = true;
-            ok.Location = new Point(UiScale.S(100), UiScale.S(216));
+            ok.Location = new Point(UiScale.S(100), UiScale.S(262));
             ok.Size = new Size(UiScale.S(90), UiScale.S(32));
             ok.DialogResult = DialogResult.OK;
             FlatButton cancel = new FlatButton();
             cancel.Text = "取消";
-            cancel.Location = new Point(UiScale.S(202), UiScale.S(216));
+            cancel.Location = new Point(UiScale.S(202), UiScale.S(262));
             cancel.Size = new Size(UiScale.S(90), UiScale.S(32));
             cancel.DialogResult = DialogResult.Cancel;
             Controls.Add(ok);

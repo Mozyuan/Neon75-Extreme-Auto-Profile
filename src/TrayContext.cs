@@ -43,7 +43,7 @@ namespace Neon75ExtremeAutoProfile
 
         // “现在谁在管档位”只用一个字段回答，不再用 一个 bool + 一个字符串 拼。
         // Auto = 自动切换在工作；其余三种都是暂停，区别只在于为什么停的。
-        private enum RunState { Auto, PausedManual, PausedByUser, PausedExternal, PausedBusy }
+        private enum RunState { Auto, PausedManual, PausedByUser, PausedBusy }
         private RunState _state = RunState.Auto;
         private bool Enabled { get { return _state == RunState.Auto; } }
 
@@ -657,7 +657,6 @@ namespace Neon75ExtremeAutoProfile
             switch (_state)
             {
                 case RunState.PausedManual: return "手动切换";
-                case RunState.PausedExternal: return "检测到手动切换";
                 case RunState.PausedBusy: return "设备被其它程序占用";
                 // 自己在菜单里按的暂停不需要解释原因，菜单项写「继续自动切换」就够清楚
                 default: return "";
@@ -747,19 +746,36 @@ namespace Neon75ExtremeAutoProfile
             try { _tray.Text = text; } catch { }
             try { if (_statusItem != null) _statusItem.Text = MenuStatusText(); } catch { }
 
-            // 图标只负责回答“现在是第几档”：有档位就画对应颜色的数字，
-            // 暂停状态放在提示文字和菜单里，避免出现“灯是3档、图标是灰点”的打架
+            // 图标回答两件事：正常时是“第几档”，让路时换成暂停符号（灰底两竖杠），
+            // 让人一眼看出“自动切换暂时不管了”，不用去悬停看提示
             int shown = _actual >= 0 ? _actual : _applied;
+            bool yielded = _driverFront || _webDriverOpen;
             int idx = (!_devicePresent || !_kbAwake || shown < 0) ? -1 : shown;
-            if (idx != _iconIndex)
+            int key = yielded ? -2 : idx;   // -2 借用表示“让路中”，避免和 -1 撞
+            if (key != _iconIndex)
             {
                 try
                 {
-                    _tray.Icon = MakeIcon(idx);
-                    _iconIndex = idx;
+                    _tray.Icon = MakeIcon(yielded ? -1 : idx, yielded);
+                    _iconIndex = key;
                 }
                 catch { }
             }
+        }
+
+        // 让路开始时弹一次气泡，免得人以为工具坏了或自动切换失效
+        private void NotifyYield(bool entering, string why)
+        {
+            try
+            {
+                if (entering)
+                    _tray.ShowBalloonTip(4000, "自动切换已暂停",
+                        why + "，切走或关掉它就自动恢复", ToolTipIcon.Info);
+                else
+                    _tray.ShowBalloonTip(2500, "自动切换已恢复",
+                        "继续按前台程序切档", ToolTipIcon.Info);
+            }
+            catch { }
         }
 
         // 菜单顶部那一行：档位 · 连接方式 · 运行状态。
@@ -836,10 +852,11 @@ namespace Neon75ExtremeAutoProfile
 
         // index = 0..3 显示档位数字与配色；-1 表示没有档位信息（未连接 / 休眠 / 读不到）
         // 配色跟侧灯共用一套，避免“灯是一个色、图标是另一个色”
-        private Icon MakeIcon(int index)
+        private Icon MakeIcon(int index, bool yielded = false)
         {
-            Color c = index < 0 ? Color.FromArgb(0x7A, 0x7A, 0x7A) : _settings.SideColors[index];
-            return Icon.FromHandle(MakeIconBitmap(index, c).GetHicon());
+            Color c = yielded ? Color.FromArgb(0x8E, 0x8E, 0x8E)
+                    : (index < 0 ? Color.FromArgb(0x7A, 0x7A, 0x7A) : _settings.SideColors[index]);
+            return Icon.FromHandle(MakeIconBitmap(index, c, yielded).GetHicon());
         }
 
         // 仅用于核对托盘图标在自定义颜色下的可读性（--icon-test）
@@ -863,8 +880,9 @@ namespace Neon75ExtremeAutoProfile
         }
 
         // index = 0..3 显示档位数字与配色；-1 表示没有档位信息（未连接 / 休眠 / 读不到）
+        // yielded = true 时画两条竖杠，表示让路中（自动切换暂停），这时不显示档位数字
         // 配色跟侧灯共用一套，避免“灯是一个色、图标是另一个色”
-        private static Bitmap MakeIconBitmap(int index, Color c)
+        private static Bitmap MakeIconBitmap(int index, Color c, bool yielded = false)
         {
             Bitmap bmp = new Bitmap(16, 16);
             using (Graphics g = Graphics.FromImage(bmp))
@@ -877,14 +895,26 @@ namespace Neon75ExtremeAutoProfile
                 // 浅色底上的白字看不清，按亮度自动换深色字
                 int lum = (c.R * 299 + c.G * 587 + c.B * 114) / 1000;
                 Color digit = lum > 150 ? Color.FromArgb(0x22, 0x22, 0x22) : Color.White;
-                string t = index < 0 ? "-" : (index + 1).ToString();
-                using (Font f = new Font("Segoe UI", 10f, FontStyle.Bold, GraphicsUnit.Pixel))
-                using (SolidBrush wb = new SolidBrush(digit))
-                using (StringFormat sf = new StringFormat())
+                if (yielded)
                 {
-                    sf.Alignment = StringAlignment.Center;
-                    sf.LineAlignment = StringAlignment.Center;
-                    g.DrawString(t, f, wb, new RectangleF(0, 0, 16, 16), sf);
+                    // 让路中：两条竖杠（暂停符号），不再显示档位数字
+                    using (SolidBrush wb = new SolidBrush(Color.White))
+                    {
+                        g.FillRectangle(wb, 4.4f, 4.2f, 2.4f, 7.6f);
+                        g.FillRectangle(wb, 9.2f, 4.2f, 2.4f, 7.6f);
+                    }
+                }
+                else
+                {
+                    string t = index < 0 ? "-" : (index + 1).ToString();
+                    using (Font f = new Font("Segoe UI", 10f, FontStyle.Bold, GraphicsUnit.Pixel))
+                    using (SolidBrush wb = new SolidBrush(digit))
+                    using (StringFormat sf = new StringFormat())
+                    {
+                        sf.Alignment = StringAlignment.Center;
+                        sf.LineAlignment = StringAlignment.Center;
+                        g.DrawString(t, f, wb, new RectangleF(0, 0, 16, 16), sf);
+                    }
                 }
             }
             return bmp;
@@ -984,6 +1014,7 @@ namespace Neon75ExtremeAutoProfile
                 {
                     Log(_webDriverOpen ? "网页版驱动（Web HUB）在浏览器里开着，先不碰键盘"
                                        : "网页版驱动的标签页不见了，等让路结束再接手");
+                    if (_webDriverOpen) NotifyYield(true, "网页版驱动（Web HUB）开着");
                     UpdateTip();
                 }
             }
@@ -1020,6 +1051,7 @@ namespace Neon75ExtremeAutoProfile
                 {
                     _driverFront = true;
                     Log(_upgraderRunning ? "官方升级工具在跑，先不碰键盘" : "官方驱动在前台，先不碰键盘");
+                    NotifyYield(true, _upgraderRunning ? "官方升级工具在运行" : "官方驱动在前台");
                     UpdateTip();
                 }
                 // 连句柄一起放掉：有些驱动要独占设备，光是不读写也可能被挡
@@ -1033,6 +1065,7 @@ namespace Neon75ExtremeAutoProfile
             {
                 _driverFront = false;
                 Log("官方驱动让出前台，恢复自动切换");
+                NotifyYield(false, null);
                 UpdateTip();
             }
 
@@ -1359,14 +1392,14 @@ namespace Neon75ExtremeAutoProfile
         private void AcceptActual(int actual)
         {
             if (actual == _actual) return;
-            bool manual = (_actual >= 0 && _applied >= 0 && actual != _applied);
-            if (manual)
+            bool external = (_actual >= 0 && _applied >= 0 && actual != _applied);
+            if (external)
             {
-                Log("检测到手动切换：当前板载" + (actual + 1));
-                // 不再作为可选项：你在官方驱动（桌面版/网页版）里改过的档，程序一律不抢。
-                Pause(RunState.PausedExternal, null, null,
-                    "检测到你手动改了档位，已暂停自动切换");
-                ShowBalloon("已暂停自动切换", "检测到你手动切换了板载。要继续自动切换：右键托盘 →「继续自动切换」。");
+                // 档位不是程序写的（驱动里改的、或别的工具改的）。
+                // 以前这里会立刻暂停自动切换，但有了“官方驱动在前台就整体让路”之后，
+                // 在驱动里改档本来就被让路窗口罩住了，出来再判一次“手动改档”等于自己把自己停掉，
+                // 反而要你手动点继续。所以现在只记一笔，接着按规则干活。
+                Log("档位被外部改成板载" + (actual + 1) + "，继续自动切换");
             }
             _actual = actual;
             // 档位是你（或驱动、或程序）改的都不管，灯一律跟着真实档位走
@@ -1377,15 +1410,13 @@ namespace Neon75ExtremeAutoProfile
         // 切档后把侧灯点成该档的颜色：独占全屏时也能一眼看到当前是哪档。
         // 只认键盘的真实档位，所以不管是程序自动切的、托盘手动切的、还是你在驱动里切的，
         // 灯最后都会回到“当前档位对应的颜色”这一个状态。
-        // 亮度 1~5 档 = 按比例缩 RGB（1 档 20%，5 档 100%）。
-        // 那条灯效命令自带的亮度字节实测分不出档位，只能靠缩颜色来变暗。
-        private static Color Dim(Color c, int level)
+        // 亮度走固件自带的亮度字节（1~4，4 最亮），不再靠按比例缩 RGB：
+        // 那条帧里的亮度字段实测有效，超过 4 的值会被固件按最高档处理。
+        private static byte BrightnessLevel(int level)
         {
             if (level < 1) level = 1;
-            if (level > 5) level = 5;
-            if (level >= 5) return c;
-            double f = level / 5.0;
-            return Color.FromArgb((int)Math.Round(c.R * f), (int)Math.Round(c.G * f), (int)Math.Round(c.B * f));
+            if (level > 4) level = 4;
+            return (byte)level;
         }
 
         private void ApplySideLight(int profile)
@@ -1393,13 +1424,13 @@ namespace Neon75ExtremeAutoProfile
             if (!_settings.SideLight) return;
             if (profile < 0 || profile > 3) return;
             Color c = _settings.SideColors[profile];
-            Color lit = Dim(c, _settings.SideBrightness);
-            if (_kb.SetSideLight(lit.R, lit.G, lit.B, HidKeyboard.SideBrightnessFull))
+            byte level = BrightnessLevel(_settings.SideBrightness);
+            if (_kb.SetSideLight(c.R, c.G, c.B, level))
             {
                 _sideApplied = profile;
                 _sideFailFor = int.MinValue;
-                Log("侧灯 → 板载" + (profile + 1) + " 颜色 " + lit.R + "," + lit.G + "," + lit.B
-                    + (lit == c ? "" : "（" + c.R + "," + c.G + "," + c.B + " 按 " + _settings.SideBrightness + " 档调暗）"));
+                Log("侧灯 → 板载" + (profile + 1) + " 颜色 " + c.R + "," + c.G + "," + c.B
+                    + " 亮度 " + level + " 档");
             }
             else
             {
@@ -1417,8 +1448,8 @@ namespace Neon75ExtremeAutoProfile
         {
             // 写不进去就抛出来，让颜色窗口提示一下，别让人觉得“点了没反应”
             if (!_devicePresent) throw new InvalidOperationException("键盘未连接");
-            Color lit = Dim(c, brightness);
-            if (!_kb.SetSideLight(lit.R, lit.G, lit.B, HidKeyboard.SideBrightnessFull))
+            Color lit = c;
+            if (!_kb.SetSideLight(lit.R, lit.G, lit.B, BrightnessLevel(brightness)))
                 throw new InvalidOperationException("写入未成功（设备忙）");
         }
 

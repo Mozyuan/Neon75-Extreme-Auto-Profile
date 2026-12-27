@@ -480,15 +480,15 @@ namespace Neon75ExtremeAutoProfile
         // 侧灯：命令 08 + 开关01 + 灯效04(常亮) + 亮度 + 速度07 + R G B，校验在 [8]
         // 很长的 payload，校验位不在常见的 [7]，实测必须是 [8] 才会被键盘接受
         //
-        // 注意：这条命令只有「颜色 + 开关」是真实可用的。亮度字节实测只在 0 附近才把灯压灭，
-        // 1~20 之间肉眼分辨不出档位差；灯效编号也不是驱动那套（驱动里随波逐流=4，
-        // 这里写 4 仍是常亮）。所以亮度一律写满 20，调暗靠上层按比例缩 RGB。
+        // 亮度字节是真实有效的，范围 0~4（4 最亮）。固件把大于 4 的值一律按最高档处理，
+        // 所以以前恒定写 20 就等于一直最亮、肉眼看不出任何档位差。
+        // 灯效编号不是驱动那套（驱动里随波逐流=4，这里写 4 仍是常亮）。
         public bool SetSideLight(byte r, byte g, byte b)
         {
             return SetSideLight(r, g, b, SideBrightnessFull);
         }
 
-        public const byte SideBrightnessFull = 20;
+        public const byte SideBrightnessFull = 4;
 
         public bool SetSideLight(byte r, byte g, byte b, byte level)
         {
