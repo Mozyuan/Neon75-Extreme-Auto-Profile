@@ -4,6 +4,7 @@
 # 下面这些是发给别人的默认值：什么都不做，等你配了规则才开始工作
 default=-1
 sidelight=0
+sidebright=4
 sidecolor1=57,197,187
 sidecolor2=255,0,0
 sidecolor3=108,255,0
