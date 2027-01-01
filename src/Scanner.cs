@@ -1,4 +1,4 @@
-﻿using System;
+﻿﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -12,7 +12,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
-namespace Neon75ExtremeAutoProfile
+namespace Neon75ExtremeTool
 {    // ============================ 游戏扫描 ============================
     internal static class GameScanner
     {
@@ -135,14 +135,24 @@ namespace Neon75ExtremeAutoProfile
 
                     string exe = FindMainExe(subs[k], display);
                     if (string.IsNullOrEmpty(exe)) continue;
-                    if (!seen.Add(exe)) continue;
-
-                    AppEntry e = new AppEntry();
-                    e.Name = display;
-                    e.Exe = exe.ToLowerInvariant();
-                    result.Add(e);
+                    AddFound(result, seen, display, exe);
                 }
             }
+            return Finish(result);
+        }
+
+        // 三个扫描器（WeGame / Steam / Epic）共用的收尾：去重后建条目
+        private static void AddFound(List<AppEntry> result, HashSet<string> seen, string name, string exe)
+        {
+            if (!seen.Add(exe)) return;
+            AppEntry e = new AppEntry();
+            e.Name = name;
+            e.Exe = exe.ToLowerInvariant();
+            result.Add(e);
+        }
+
+        private static List<AppEntry> Finish(List<AppEntry> result)
+        {
             result.Sort(delegate (AppEntry a, AppEntry b) { return string.Compare(a.Name, b.Name, StringComparison.CurrentCulture); });
             return result;
         }
@@ -198,22 +208,18 @@ namespace Neon75ExtremeAutoProfile
                         string gdir = Path.Combine(sa, "common", dir);
                         string exe = FindMainExe(gdir, dir);
                         if (string.IsNullOrEmpty(exe)) continue;
-                        if (!seen.Add(exe)) continue;
-                        AppEntry e = new AppEntry();
-                        e.Name = name;
-                        e.Exe = exe.ToLowerInvariant();
-                        result.Add(e);
+                        AddFound(result, seen, name, exe);
                     }
                     catch { }
                 }
             }
-            result.Sort(delegate (AppEntry a, AppEntry b) { return string.Compare(a.Name, b.Name, StringComparison.CurrentCulture); });
-            return result;
+            return Finish(result);
         }
 
         public static List<AppEntry> ScanEpic()
         {
             List<AppEntry> result = new List<AppEntry>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             string dat = @"C:\ProgramData\Epic\UnrealEngineLauncher\LauncherInstalled.dat";
             if (!File.Exists(dat)) return result;
             try
@@ -231,15 +237,11 @@ namespace Neon75ExtremeAutoProfile
                     if (Regex.IsMatch(nm, "^[0-9a-fA-F]{16,}$")) nm = Path.GetFileName(dir);
                     string exe = FindMainExe(dir, Path.GetFileName(dir));
                     if (string.IsNullOrEmpty(exe)) continue;
-                    AppEntry e = new AppEntry();
-                    e.Name = nm;
-                    e.Exe = exe.ToLowerInvariant();
-                    result.Add(e);
+                    AddFound(result, seen, nm, exe);
                 }
             }
             catch { }
-            result.Sort(delegate (AppEntry a, AppEntry b) { return string.Compare(a.Name, b.Name, StringComparison.CurrentCulture); });
-            return result;
+            return Finish(result);
         }
     }
 

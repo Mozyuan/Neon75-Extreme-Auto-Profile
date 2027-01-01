@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <!--
+      目标 .NET Framework 4.8：
+      Win10 1903+ 与 Win11 都自带，用户无需安装任何运行时。
+      WinForms / System.Drawing 也在框架内，不用额外 NuGet。
+      唯一的外部引用是 Microsoft.Windows.SDK.Contracts（仅编译期需要，
+      运行时靠系统自带的 WinRT 互操作，不会额外产出 dll）。
+    -->
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>Neon75-Extreme-Tool</AssemblyName>
+    <RootNamespace>Neon75ExtremeTool</RootNamespace>
+    <Version>1.6.0</Version>
+    <AssemblyVersion>1.6.0</AssemblyVersion>
+    <FileVersion>1.6.0</FileVersion>
+    <Nullable>disable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <StartupObject>Neon75ExtremeTool.Program</StartupObject>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <GenerateBindingRedirectsOutputType>true</GenerateBindingRedirectsOutputType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Drawing" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.Windows.SDK.Contracts" Version="10.0.19041.1" />
+  </ItemGroup>
+
+</Project>

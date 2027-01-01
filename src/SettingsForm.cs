@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -6,41 +6,148 @@ using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
-namespace Neon75ExtremeAutoProfile
+namespace Neon75ExtremeTool
 {    // ============================ 设置窗口 ============================
-    internal sealed class SettingsForm : Form
+    // 外壳只管四件事：顶栏状态、顶部两个选项、左右并排的两页、底部保存/取消。
+    // 两个页面各自在 SettingsForm.Rules.cs / SettingsForm.Music.cs 里搭，
+    // 装进 SlideHost 排成一条横向长条，切页时整条平移——所以两页同时存在，
+    // 来回切不重建控件，表格选中行和正在改的输入都不会丢。
+    internal sealed partial class SettingsForm : Form
     {
-        private readonly DataGridView _grid;
-        private readonly ChoiceBox _defaultBox;
-        private int _defaultProfile = -1;
         private readonly Settings _settings;
-        private readonly List<AppEntry> _current;
-        private readonly CheckBox _chkAutoStart;
-        private readonly CheckBox _chkSideLight;
-        private Color[] _sideColors;
-        private int _sideBrightness = 3;
-        private readonly Action<Color, int> _previewSide;
         private readonly Func<LinkStatus> _status;
-        private readonly HeadBar _head;
+        private readonly Action<Color, int> _previewSide;
+        private readonly CoverService _cover;
+        // 当前实际停在哪个板载（侧灯预览要知道用第几号颜色）
+        private readonly Func<int> _currentProfile;
+
+        private HeadBar _head;
+
+        // 只有自测参数会用到：--music 让窗口直接落在音乐页，方便单独截图核对
+        internal static int StartIndex = 0;
         private System.Windows.Forms.Timer _headTimer;
 
+        // 即时生效通道：音乐页 / 侧灯 / 默认档 / 开机自启这些“点一下就该有反应”的项，
+        // 改完直接从这里出去落盘并下发，不走“保存”。参数 true 表示动到了封面跟色，
+        // 需要把采集服务重启一次（那一步要 join 线程，约 100ms，能省就省）。
+        internal Action<bool> Live;
+
+        private void FireLive(bool touchCover)
+        {
+            if (Live != null) Live(touchCover);
+        }
+
+        // 把“即时生效那些项”的当前控件值写进配置对象。
+        // Result 和即时下发都用它，免得两处各读一遍控件、迟早对不上。
+        internal void ApplyLiveTo(Settings s)
+        {
+            if (s == null) return;
+            s.DefaultProfile = _defaultProfile;
+            s.SideLight = _chkSideLight != null && _chkSideLight.Checked;
+            s.SideColors = _sideColors;
+            s.SideBrightness = _sideBrightness;
+
+            s.CoverEnabled = _chkCover != null && _chkCover.Checked;
+            s.CoverRhythm = _chkRhythm != null && _chkRhythm.Checked;
+            s.CoverLum = _lumPicker != null ? _lumPicker.SelectedIndex : _coverLum;
+            s.RhythmBalance = _balancePicker != null ? _balancePicker.SelectedIndex : _rhythmBalance;
+            s.CoverDevice = string.IsNullOrEmpty(_coverDevice) ? "auto" : _coverDevice;
+        }
+
+        // 底栏只剩「关闭」，页切换不需要再改按钮文案；
+        // “表格没保存就关窗”这件事交给 OnFormClosing 弹三选。
+        private bool _collecting;   // Collect 里置位：这时的关闭是“保存成功后的关闭”，别再弹提示
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!_collecting && GridDirty())
+            {
+                DialogResult r = MessageBox.Show(this,
+                    "表格里的改动还没保存。\n\n"
+                    + "是：保存后关闭\n否：不保存，直接关闭（改动丢弃）\n取消：回到窗口继续编辑",
+                    "表格还没保存", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button1);
+                if (r == DialogResult.Yes)
+                {
+                    Collect();
+                    // Collect 校验不过时会弹窗并停在原地，这里要把关闭拦下来
+                    if (DialogResult != DialogResult.OK) e.Cancel = true;
+                }
+                else if (r == DialogResult.Cancel)
+                {
+                    e.Cancel = true;
+                }
+            }
+            base.OnFormClosing(e);
+        }
+
+        private BigTabs _tab;
+        private SlideHost _host;
+        private Panel _pageRules;
+        private Panel _pageMusic;
+
+        // ---- 切换规则页 ----
+        private DataGridView _grid;
+        private ChoiceBox _defaultBox;
+        private int _defaultProfile = -1;
+        private readonly List<AppEntry> _current;
+        private readonly bool _autoStartInit;
+        private ToggleSwitch _chkAutoStart;
+        private ToggleSwitch _chkSideLight;
+        private Color[] _sideColors;
+        private int _sideBrightness;
+
+        // ---- 音乐播放页 ----
+        private ToggleSwitch _chkCover;
+        private ToggleSwitch _chkRhythm;
+        private Segmented _lumPicker;
+        private Segmented _balancePicker;
+        private ChoiceBox _deviceBox;
+        private ShotView _shot;
+        private bool _coverEnabled;
+        private bool _coverRhythm;
+        private int _coverLum = 4;
+        private int _rhythmBalance = 1;
+        private string _coverDevice = "auto";
+        private System.Windows.Forms.Timer _shotTimer;
+        // 仅自测参数触发的定时器：窗口提前关掉时兜底停掉，别让 Tick 拴住窗体
+        private readonly List<System.Windows.Forms.Timer> _selfTestTimers = new List<System.Windows.Forms.Timer>();
+        // 预览读柱值用的缓冲：30Hz 重绘时不每拍都 new 一个数组
+        private readonly byte[] _barsBuf = new byte[15];
+
+        private FlatButton _btnOk;
+        private FlatButton _btnCancel;
+
         public SettingsForm(Settings settings, Func<LinkStatus> status, bool autoStart)
-            : this(settings, status, autoStart, null)
+            : this(settings, status, autoStart, null, null, null)
         {
         }
 
-        public SettingsForm(Settings settings, Func<LinkStatus> status, bool autoStart, Action<Color, int> previewSide)
+        public SettingsForm(Settings settings, Func<LinkStatus> status, bool autoStart,
+                            Action<Color, int> previewSide, CoverService cover, Func<int> currentProfile)
         {
             _settings = settings;
             _status = status;
             _previewSide = previewSide;
+            _cover = cover;
+            _currentProfile = currentProfile;
+            _autoStartInit = autoStart;
+
             _sideBrightness = settings.SideBrightness;
+            _sideColors = new Color[4];
+            for (int i = 0; i < 4; i++) _sideColors[i] = settings.SideColors[i];
+
+            _coverEnabled = settings.CoverEnabled;
+            _coverRhythm = settings.CoverRhythm;
+            _coverLum = settings.CoverLum;
+            _rhythmBalance = settings.RhythmBalance;
+            _coverDevice = string.IsNullOrEmpty(settings.CoverDevice) ? "auto" : settings.CoverDevice;
+
             _current = new List<AppEntry>();
             for (int i = 0; i < settings.Apps.Count; i++)
             {
@@ -51,166 +158,110 @@ namespace Neon75ExtremeAutoProfile
                 _current.Add(e);
             }
 
-            Text = "霓虹超竞版 板载自动切换 · 设置";
+            SetupWindow();
+            BuildShell(autoStart);
+            StartHeadTimer();
+
+            // 音乐页的实时预览：封面 / 屏幕色 / 灯色 / 15 段柱值，60ms 从正在跑的服务取一次（够跟得上律动）
+            if (_cover != null)
+            {
+                _shotTimer = new System.Windows.Forms.Timer();
+                _shotTimer.Interval = 33;   // ~30Hz，跟得上律动的段值刷新
+                _shotTimer.Tick += delegate { RefreshShot(); };
+                _shotTimer.Start();
+            }
+        }
+
+        private void SetupWindow()
+        {
+            Text = "霓虹超竞版 键盘工具 · 设置";
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Bg;
-            ClientSize = new Size(800, 566);
-            MinimumSize = new Size(800, 506);
+            ClientSize = new Size(860, 640);
+            // 最小高度不能低于初始高度：音乐页的内容刚好排满 640，
+            // 再矮下去预览块会顶到设备下拉上。
+            MinimumSize = new Size(860, 640);
             Font = new Font("Microsoft YaHei UI", 9f);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
             catch { Icon = SystemIcons.Application; }
+        }
 
+        private HeadBar BuildHead()
+        {
             HeadBar head = new HeadBar();
-            head.Height = 48;
+            head.Location = new Point(0, 0);
+            head.Size = new Size(860, 48);
             _head = head;
-            LinkStatus st0 = status != null ? status() : null;
+            LinkStatus st0 = _status != null ? _status() : null;
             head.SetStatus(st0 != null ? st0.Text : "", st0 == null || st0.Ok);
+            return head;
+        }
 
-            Panel body = new Panel();
-            body.Dock = DockStyle.Fill;
-            body.BackColor = Theme.Bg;
-            body.Padding = new Padding(16, 12, 16, 10);
+        // 顶部选项 + 滑动宿主 + 底栏
+        private void BuildShell(bool autoStart)
+        {
+            // 顶栏和选项条合成一个「Top 容器」，里面两条手工 SetBounds。
+            // 这样窗口只剩 Top / Bottom / Fill 三层 Dock，不用再靠 Controls.Add 的先后
+            // 去推断谁先占位——两个 Dock=Top 抢位置时，差一步就是整片布局错位。
+            Panel topArea = new Panel();
+            topArea.Dock = DockStyle.Top;
+            topArea.Height = 104;                // 48 顶栏 + 56 大标签条
+            topArea.BackColor = Theme.Bg;
 
-            _grid = new DataGridView();
-            _grid.Dock = DockStyle.Fill;
-            _grid.AllowUserToAddRows = true;
-            _grid.AllowUserToDeleteRows = true;
-            _grid.AllowUserToResizeRows = false;
-            _grid.RowHeadersVisible = false;
-            _grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
-            _grid.BackgroundColor = Theme.Card;
-            _grid.GridColor = Color.FromArgb(240, 241, 244);
-            _grid.BorderStyle = BorderStyle.None;
-            _grid.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
-            _grid.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
-            _grid.EnableHeadersVisualStyles = false;
-            _grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
-            _grid.MultiSelect = true;
-            _grid.EditMode = DataGridViewEditMode.EditOnKeystrokeOrF2;
-            _grid.RowTemplate.Height = UiScale.S(32);
-            _grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
-            _grid.ColumnHeadersHeight = UiScale.S(36);
-            _grid.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(247, 248, 250);
-            _grid.ColumnHeadersDefaultCellStyle.ForeColor = Theme.TextSub;
-            _grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = Color.FromArgb(247, 248, 250);
-            _grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = Theme.TextSub;
-            _grid.ColumnHeadersDefaultCellStyle.Font = new Font("Microsoft YaHei UI", 9f);
-            _grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(UiScale.S(8), 0, 0, 0);
-            _grid.DefaultCellStyle.BackColor = Theme.Card;
-            _grid.DefaultCellStyle.ForeColor = Theme.Text;
-            _grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(232, 240, 254);
-            _grid.DefaultCellStyle.SelectionForeColor = Theme.Text;
-            _grid.DefaultCellStyle.Padding = new Padding(UiScale.S(8), 0, 0, 0);
-            _grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(251, 251, 253);
-            _grid.AlternatingRowsDefaultCellStyle.SelectionBackColor = Color.FromArgb(232, 240, 254);
-            _grid.AlternatingRowsDefaultCellStyle.SelectionForeColor = Theme.Text;
+            HeadBar head = BuildHead();
+            topArea.Controls.Add(head);
 
-            DataGridViewTextBoxColumn cName = new DataGridViewTextBoxColumn();
-            cName.HeaderText = "游戏或应用";
-            cName.Name = "name";
-            cName.FillWeight = 45;
-            _grid.Columns.Add(cName);
+            Panel tabBar = new Panel();
+            tabBar.Location = new Point(0, 48);
+            tabBar.Size = new Size(860, 56);
+            tabBar.BackColor = Theme.Bg;
 
-            DataGridViewTextBoxColumn cExe = new DataGridViewTextBoxColumn();
-            cExe.HeaderText = "进程名";
-            cExe.Name = "exe";
-            cExe.FillWeight = 35;
-            _grid.Columns.Add(cExe);
-
-            DataGridViewTextBoxColumn cProf = new DataGridViewTextBoxColumn();
-            cProf.HeaderText = "板载";
-            cProf.Name = "profile";
-            cProf.FillWeight = 20;
-            cProf.ReadOnly = true;
-            _grid.Columns.Add(cProf);
-
-            for (int i = 0; i < _current.Count; i++)
+            // 两个等宽大按钮铺满整条，而不是挤在左侧的一小条胶囊
+            _tab = new BigTabs();
+            _tab.Items = new string[] { "自动切换板载", "增强音乐律动" };
+            _tab.Dock = DockStyle.Fill;
+            _tab.SelectionChanged += delegate
             {
-                int idx = _grid.Rows.Add();
-                _grid.Rows[idx].Cells[0].Value = _current[i].Name;
-                _grid.Rows[idx].Cells[1].Value = _current[i].Exe;
-                _grid.Rows[idx].Cells[2].Value = ProfileText(_current[i].Profile);
-            }
+                if (_host != null) _host.GoTo(_tab.SelectedIndex, true);
+            };
+            tabBar.Controls.Add(_tab);
+            topArea.Controls.Add(tabBar);
 
-            // 列表操作条：这些按钮作用在表格上，就贴着表格放，别和“全局设置”混在底栏
-            Panel tools = new Panel();
-            tools.Dock = DockStyle.Top;
-            tools.Height = 48;
-            tools.BackColor = Theme.Bg;
+            EventHandler placeTop = delegate
+            {
+                if (topArea.ClientSize.Width <= 0) return;
+                head.SetBounds(0, 0, topArea.ClientSize.Width, UiScale.S(48));
+                tabBar.SetBounds(0, head.Height, topArea.ClientSize.Width, UiScale.S(56));
+            };
+            topArea.Resize += placeTop;
 
+            _host = new SlideHost();
+            _host.Dock = DockStyle.Fill;
+
+            _pageRules = new Panel();
+            _pageRules.BackColor = Theme.Bg;
+            BuildRulesPage(_pageRules);
+
+            _pageMusic = new Panel();
+            _pageMusic.BackColor = Theme.Bg;
+            BuildMusicPage(_pageMusic);
+
+            _host.AddPage(_pageRules);
+            _host.AddPage(_pageMusic);
+
+            // ---- 底栏：窗口级操作（不属于任何一页） ----
             Panel bottom = new Panel();
             bottom.Dock = DockStyle.Bottom;
-            bottom.Height = 168;
+            bottom.Height = 60;
             bottom.BackColor = Theme.Card;
             bottom.Paint += delegate(object s, PaintEventArgs pe)
             {
                 using (Pen p = new Pen(Theme.Border)) pe.Graphics.DrawLine(p, 0, 0, bottom.Width, 0);
-                // 设置项和底部操作之间拉一条淡线：保存/取消是“结束编辑”，不是又一个设置项
-                using (Pen p2 = new Pen(Color.FromArgb(229, 231, 237)))
-                    pe.Graphics.DrawLine(p2, UiScale.S(20), UiScale.S(116), bottom.Width - UiScale.S(20), UiScale.S(116));
             };
-
-            Label defLabel = new Label();
-            defLabel.Text = "没匹配到游戏或应用时：";
-            defLabel.AutoSize = true;
-            defLabel.ForeColor = Theme.Text;
-            defLabel.Location = new Point(20, 24);
-
-            _defaultBox = new ChoiceBox();
-            // 按标签实际宽度摆放，避免文案变长后压到下拉框
-            int defLabelW = (int)(TextRenderer.MeasureText(defLabel.Text, Font).Width / UiScale.F);
-            int defBoxX = 20 + defLabelW + 8;
-            _defaultBox.Location = new Point(defBoxX, 16);
-            _defaultBox.Size = new Size(200, 32);
-            _defaultProfile = settings.DefaultProfile;
-            _defaultBox.SetValue(ProfileText(_defaultProfile));
-            _defaultBox.Menu = ProfileMenu(_defaultProfile, delegate(int p)
-            {
-                _defaultProfile = p;
-                _defaultBox.SetValue(ProfileText(p));
-            });
-
-            FlatButton btnRun = new FlatButton();
-            btnRun.Text = "从运行中的程序选…";
-            btnRun.Location = new Point(0, 4);
-            btnRun.Size = new Size(156, 32);
-            btnRun.Click += delegate { PickRunning(); };
-
-            FlatButton btnSteam = new FlatButton();
-            btnSteam.Text = "扫描 Steam";
-            btnSteam.Location = new Point(312, 4);
-            btnSteam.Size = new Size(100, 32);
-            btnSteam.Click += delegate { AddScanned(GameScanner.ScanSteam(), "Steam"); };
-
-            FlatButton btnEpic = new FlatButton();
-            btnEpic.Text = "扫描 Epic";
-            btnEpic.Location = new Point(420, 4);
-            btnEpic.Size = new Size(88, 32);
-            btnEpic.Click += delegate { AddScanned(GameScanner.ScanEpic(), "Epic"); };
-
-            FlatButton btnWeGame = new FlatButton();
-            btnWeGame.Text = "扫描 WeGame";
-            btnWeGame.Location = new Point(516, 4);
-            btnWeGame.Size = new Size(112, 32);
-            btnWeGame.Click += delegate { AddScanned(GameScanner.ScanWeGame(), "WeGame"); };
-
-            FlatButton btnBrowse = new FlatButton();
-            btnBrowse.Text = "选择 exe 文件…";
-            btnBrowse.Location = new Point(164, 4);
-            btnBrowse.Size = new Size(140, 32);
-            btnBrowse.Click += delegate { AddByBrowse(); };
-
-            // 删除放在操作条最右端：它只作用于表格里的那一行，和左边的“加进来”分开
-            FlatButton btnDel = new FlatButton();
-            btnDel.Text = "删除选中行";
-            btnDel.DangerStyle = true;
-            btnDel.Location = new Point(664, 4);
-            btnDel.Size = new Size(104, 32);
-            btnDel.Click += delegate { DeleteSelected(); };
 
             FlatButton btnCfg = new FlatButton();
             btnCfg.Text = "打开配置文件";
-            btnCfg.Location = new Point(548, 16);
+            btnCfg.Location = new Point(20, 14);
             btnCfg.Size = new Size(120, 32);
             btnCfg.Click += delegate
             {
@@ -219,171 +270,161 @@ namespace Neon75ExtremeAutoProfile
 
             FlatButton btnDir = new FlatButton();
             btnDir.Text = "打开文件夹";
-            btnDir.Location = new Point(676, 16);
+            btnDir.Location = new Point(148, 14);
             btnDir.Size = new Size(104, 32);
             btnDir.Click += delegate
             {
                 try { Process.Start("explorer.exe", AppDomain.CurrentDomain.BaseDirectory); } catch { }
             };
 
-            // 底栏：
-            //   1 默认档
-            //   2 两个开关竖着排在左列（侧灯 + 颜色 / 开机自启），右列是两个“打开…”
-            //     「在官方驱动里手动改档后暂停」这个开关已经去掉了，
-            //     因为驱动在前台时程序整体让路，驱动里怎么改都不会被抢，
-            //     也就不需要“改完再暂停”这层保险。
-            const int RIGHT = 780;   // 设计宽度 800 减去右边距 20
+            // 「保存」不在这儿：它只提交规则表，所以长在规则页的表格下面。
+            // 底栏只留“关窗”和两个脱开窗口的入口。
+            _btnCancel = new FlatButton();
+            _btnCancel.Text = "关闭";
+            _btnCancel.Size = new Size(88, 34);
+            _btnCancel.Location = new Point(0, 13);
+            _btnCancel.DialogResult = DialogResult.Cancel;
 
-            _chkSideLight = new CheckBox();
-            _chkSideLight.Text = "切换档位时，用侧灯颜色显示当前板载";
-            _chkSideLight.AutoSize = true;
-            _chkSideLight.ForeColor = Theme.Text;
-            _chkSideLight.Location = new Point(20, 56);
-            _chkSideLight.Checked = settings.SideLight;
-
-            _sideColors = new Color[4];
-            for (int i = 0; i < 4; i++) _sideColors[i] = settings.SideColors[i];
-
-            _chkAutoStart = new CheckBox();
-            _chkAutoStart.Text = "开机时自动启动";
-            _chkAutoStart.AutoSize = true;
-            _chkAutoStart.ForeColor = Theme.Text;
-            _chkAutoStart.Location = new Point(20, 84);
-            _chkAutoStart.Checked = autoStart;
-
-            // 这一排本来全是文字，塞个按钮会显得又重又难对齐：颜色入口做成文字链接
-            Label lnkColor = new Label();
-            lnkColor.Text = "自定义颜色";
-            lnkColor.AutoSize = true;
-            lnkColor.ForeColor = Theme.Accent;
-            lnkColor.BackColor = Theme.Card;
-            lnkColor.Font = new Font(Font, FontStyle.Underline);
-            lnkColor.Cursor = Cursors.Hand;
-            lnkColor.Location = new Point(20 + PrefW(_chkSideLight) + 14, 57);
-            lnkColor.MouseEnter += delegate { lnkColor.ForeColor = Theme.AccentDark; };
-            lnkColor.MouseLeave += delegate { lnkColor.ForeColor = Theme.Accent; };
-            lnkColor.Click += delegate
-            {
-                using (SideColorForm f = new SideColorForm(_sideColors, _sideBrightness, _previewSide))
-                {
-                    if (f.ShowDialog(this) != DialogResult.OK) return;
-                    for (int i = 0; i < 4; i++) _sideColors[i] = f.Result[i];
-                    _sideBrightness = f.ResultBrightness;
-                    _grid.Invalidate();   // 表格里的板载列也跟着换色
-                }
-            };
-
-            FlatButton btnOk = new FlatButton();
-            btnOk.Text = "保存";
-            btnOk.Primary = true;
-            btnOk.Location = new Point(RIGHT - 88 - 8 - 90, 124);
-            btnOk.Size = new Size(90, 34);
-            btnOk.DialogResult = DialogResult.OK;
-            btnOk.Click += delegate { Collect(); };
-
-            FlatButton btnCancel = new FlatButton();
-            btnCancel.Text = "取消";
-            btnCancel.Location = new Point(RIGHT - 88, 124);
-            btnCancel.Size = new Size(88, 34);
-            btnCancel.DialogResult = DialogResult.Cancel;
-
-            bottom.Controls.Add(defLabel);
-            bottom.Controls.Add(_defaultBox);
-            bottom.Controls.Add(_chkAutoStart);
-            bottom.Controls.Add(_chkSideLight);
-            bottom.Controls.Add(lnkColor);
             bottom.Controls.Add(btnCfg);
             bottom.Controls.Add(btnDir);
-            bottom.Controls.Add(btnOk);
-            bottom.Controls.Add(btnCancel);
+            bottom.Controls.Add(_btnCancel);
 
-            tools.Controls.Add(btnRun);
-            tools.Controls.Add(btnSteam);
-            tools.Controls.Add(btnEpic);
-            tools.Controls.Add(btnWeGame);
-            tools.Controls.Add(btnBrowse);
-            tools.Controls.Add(btnDel);
-
-            Controls.Add(body);
-            body.Controls.Add(_grid);
-            body.Controls.Add(tools);
-            Controls.Add(bottom);
-            Controls.Add(head);
-            AcceptButton = btnOk;
-            CancelButton = btnCancel;
-
-            // 第一行右侧的两个“打开…”和右下角的保存/取消跟着窗口宽度走，拉宽时贴着右边
             EventHandler placeRight = delegate
             {
-                int r = bottom.ClientSize.Width - UiScale.S(20);
-                btnDir.Left = r - btnDir.Width;
-                btnCfg.Left = btnDir.Left - UiScale.S(8) - btnCfg.Width;
-                btnCancel.Left = r - btnCancel.Width;
-                btnOk.Left = btnCancel.Left - UiScale.S(8) - btnOk.Width;
+                if (bottom.ClientSize.Width <= 0) return;
+                _btnCancel.Left = bottom.ClientSize.Width - UiScale.S(20) - _btnCancel.Width;
             };
             bottom.Resize += placeRight;
 
-            EventHandler placeDel = delegate
-            {
-                btnDel.Left = tools.ClientSize.Width - btnDel.Width;
-            };
-            tools.Resize += placeDel;
+            // Dock 顺序：Fill 先加、靠边的后加，靠边的才会先占位
+            Controls.Add(_host);
+            Controls.Add(bottom);
+            Controls.Add(topArea);
 
-            _grid.DataError += delegate { };
-            // 板载列按档位染色，扫一眼就知道哪个游戏用哪档
-            _grid.CellFormatting += delegate(object s, DataGridViewCellFormattingEventArgs ce)
-            {
-                if (ce.ColumnIndex == 2 && ce.Value != null)
-                {
-                    int pi = ProfileIndex(ce.Value);
-                    // 板载列的颜色跟侧灯的自定义颜色走（浅色会先压暗保证看得清）；
-                    // 选中行也要保留颜色，不然整行高亮时这一格的配色就没了
-                    Color pc = pi < 0 ? Theme.TextSub : Theme.ReadableOn(_sideColors[pi]);
-                    ce.CellStyle.ForeColor = pc;
-                    ce.CellStyle.SelectionForeColor = pc;
-                }
-            };
-
-            // 板载列右侧画一个小三角，提示这一格是可以点开选的
-            _grid.CellPainting += delegate(object s, DataGridViewCellPaintingEventArgs pe)
-            {
-                if (pe.ColumnIndex != 2 || pe.RowIndex < 0 || pe.Graphics == null) return;
-                if (pe.RowIndex == _grid.Rows.Count - 1 && _grid.Rows[pe.RowIndex].IsNewRow) return;
-                pe.Paint(pe.ClipBounds, DataGridViewPaintParts.All);
-                int tw = UiScale.S(8);
-                int th = UiScale.S(5);
-                int right = pe.CellBounds.Right - UiScale.S(10);
-                int cy = pe.CellBounds.Top + pe.CellBounds.Height / 2;
-                Point[] tri = new Point[]
-                {
-                    new Point(right - tw, cy - th / 2),
-                    new Point(right, cy - th / 2),
-                    new Point(right - tw / 2, cy + th / 2 + UiScale.S(1))
-                };
-                using (SolidBrush b = new SolidBrush(Theme.TextSub)) pe.Graphics.FillPolygon(b, tri);
-                pe.Handled = true;
-            };
-
-            _grid.CellClick += delegate(object s, DataGridViewCellEventArgs ce)
-            {
-                if (ce.RowIndex < 0 || ce.ColumnIndex != 2) return;
-                if (_grid.Rows[ce.RowIndex].IsNewRow) return;
-                ShowProfileMenu(ce.RowIndex);
-            };
+            // 保存按钮长在规则页、外壳阶段还没建好；回车不绑它，点按钮即可。
+            CancelButton = _btnCancel;
 
             // 高分屏下把整体几何放大（字体本来就按 DPI 渲染，这里只放大框）
             UiScale.Apply(this);
-            ClientSize = new Size(UiScale.S(800), UiScale.S(566));
-            MinimumSize = new Size(UiScale.S(800), UiScale.S(506));
+            ClientSize = new Size(UiScale.S(860), UiScale.S(640));
+            MinimumSize = new Size(UiScale.S(860), UiScale.S(640));
 
-            // 顶栏跟着真实状态走：键盘开关机后不用把窗口关掉重开
-            if (status != null)
+            placeRight(null, EventArgs.Empty);
+            // Apply 会把页的位置/尺寸也乘一遍，这里按真实客户区重新对齐
+            _tab.Select(StartIndex, false);
+            _host.GoTo(StartIndex, false);
+
+            if (AnimTest) StartAnimTest();
+
+            // 自测：1.2 秒后替用户"点一下"封面跟色开关，验证即时生效那条链路
+            // （写内存 → 落盘 → 重启采集服务）有没有真的跑通。正常启动不生效。
+            if (LiveTest)
             {
-                _headTimer = new System.Windows.Forms.Timer();
-                _headTimer.Interval = 2000;
-                _headTimer.Tick += delegate { RefreshHead(); };
-                _headTimer.Start();
+                System.Windows.Forms.Timer lt = new System.Windows.Forms.Timer();
+                _selfTestTimers.Add(lt);
+                lt.Interval = 1200;
+                lt.Tick += delegate
+                {
+                    lt.Stop();
+                    lt.Dispose();
+                    if (_chkCover != null) _chkCover.Checked = !_chkCover.Checked;
+                };
+                lt.Start();
             }
+
+            // 自测：按顺序替用户拨一遍音乐页的开关，验证每个开关都真的把帧发出去了
+            // （关律动 → 亮度 1 → 开律动 → 亮度 4 → 关封面 → 开封面 → 退出）。
+            if (MusicTest)
+            {
+                System.Windows.Forms.Timer mt = new System.Windows.Forms.Timer();
+                _selfTestTimers.Add(mt);
+                mt.Interval = 1600;
+                int step = 0;
+                mt.Tick += delegate
+                {
+                    step++;
+                    switch (step)
+                    {
+                        case 1: Console.WriteLine("[自测] 关律动"); if (_chkRhythm != null) _chkRhythm.Checked = false; break;
+                        case 2: Console.WriteLine("[自测] 亮度→1"); if (_lumPicker != null) _lumPicker.Select(1, false); break;
+                        case 3: Console.WriteLine("[自测] 开律动"); if (_chkRhythm != null) _chkRhythm.Checked = true; break;
+                        case 4: Console.WriteLine("[自测] 亮度→4"); if (_lumPicker != null) _lumPicker.Select(4, false); break;
+                        case 5: Console.WriteLine("[自测] 关封面"); if (_chkCover != null) _chkCover.Checked = false; break;
+                        case 6: Console.WriteLine("[自测] 开封面"); if (_chkCover != null) _chkCover.Checked = true; break;
+                        case 7: Console.WriteLine("[自测] 两个开关都关，看主灯有没有还回原样");
+                                if (_chkRhythm != null) _chkRhythm.Checked = false;
+                                if (_chkCover != null) _chkCover.Checked = false; break;
+                        default:
+                            mt.Stop(); mt.Dispose();
+                            Console.WriteLine("[自测] 序列结束，关闭窗口");
+                            Close();
+                            break;
+                    }
+                };
+                mt.Start();
+            }
+
+            // 自测：1.5 秒后改一格表格再关窗，验证 OnFormClosing 的三选提示真的会弹
+            if (CloseTest)
+            {
+                System.Windows.Forms.Timer ct = new System.Windows.Forms.Timer();
+                _selfTestTimers.Add(ct);
+                ct.Interval = 1500;
+                ct.Tick += delegate
+                {
+                    ct.Stop();
+                    ct.Dispose();
+                    try { if (_grid != null && _grid.Rows.Count > 0) _grid.Rows[0].Cells[0].Value = (_grid.Rows[0].Cells[0].Value ?? "") + "改"; } catch (Exception ex) { Console.WriteLine("[自测] 改表格失败：" + ex.Message); }
+                    Console.WriteLine("[自测] 已改一格表格，现在关窗，等着看三选提示");
+                    Close();
+                };
+                ct.Start();
+            }
+        }
+
+        // ---- 自测：来回切页，量滑动实际跑到多少帧 ----
+        // 只有 --anim-test 会进来；正常运行时这里是空的，不会多花一分钱
+        internal static bool AnimTest = false;
+        // 对照实验用：滑动前把表格藏起来，看空档是不是它造成的
+        internal static bool AnimTestNoGrid = false;
+        // 每 250ms 就切一次，故意让后一次动画打断前一次，测中途改道跟不跟手
+        internal static bool AnimTestFast = false;
+        // 自测：一进窗口就替你点一次封面开关，验证即时生效链路
+        internal static bool LiveTest = false;
+    internal static bool CloseTest = false;
+    // 自测：按顺序拨一遍音乐页开关（律动/亮度/封面），用来确认每个开关都真的下发
+    internal static bool MusicTest = false;
+
+        private void StartAnimTest()
+        {
+            if (AnimTestNoGrid && _grid != null) _grid.Visible = false;
+            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+            _selfTestTimers.Add(t);
+            t.Interval = AnimTestFast ? 250 : 1200;
+            int n = 0;
+            t.Tick += delegate
+            {
+                n++;
+                int idx = n % 2;
+                _tab.Select(idx, true);
+                _host.GoTo(idx, true);
+                if (n >= 10)
+                {
+                    t.Stop();
+                    t.Dispose();
+                }
+            };
+            t.Start();
+        }
+
+        private void StartHeadTimer()
+        {
+            // 顶栏跟着真实状态走：键盘开关机后不用把窗口关掉重开
+            if (_status == null) return;
+            _headTimer = new System.Windows.Forms.Timer();
+            _headTimer.Interval = 2000;
+            _headTimer.Tick += delegate { RefreshHead(); };
+            _headTimer.Start();
         }
 
         private void RefreshHead()
@@ -398,73 +439,13 @@ namespace Neon75ExtremeAutoProfile
             catch { }
         }
 
-        // 控件的实测宽度是物理像素，而 Location 之后还会被 UiScale 再乘一次，所以先除回去
-        private static int PrefW(Control c)
-        {
-            return (int)(c.PreferredSize.Width / UiScale.F);
-        }
-
-        private static string ProfileText(int p)
-        {
-            if (p < 0) return "不切换";
-            if (p > 3) return "板载配置4";
-            return "板载配置" + (p + 1);
-        }
-
-        private static int ProfileIndex(object v)
-        {
-            string s = v as string;
-            if (string.IsNullOrEmpty(s)) return -1;
-            if (s == "不切换") return -1;
-            char last = s[s.Length - 1];
-            if (last >= '1' && last <= '4') return last - '1';
-            return -1;
-        }
-
-        // 统一的档位菜单（不切换 / 板载1-4），勾选当前项
-        private static ContextMenuStrip ProfileMenu(int cur, Action<int> onPick)
-        {
-            ContextMenuStrip m = new ContextMenuStrip();
-            m.Renderer = new MenuTheme();
-            m.ShowImageMargin = true;
-            m.Font = new Font("Microsoft YaHei UI", 9f);
-            m.Padding = new Padding(0, UiScale.S(4), 0, UiScale.S(4));
-            for (int p = -1; p < 4; p++)
-            {
-                int pp = p;
-                ToolStripMenuItem it = new ToolStripMenuItem(p < 0 ? "不切换" : "板载配置" + (p + 1));
-                it.Checked = (cur == p);
-                it.Padding = new Padding(UiScale.S(4), UiScale.S(3), UiScale.S(18), UiScale.S(3));
-                it.Click += delegate { if (onPick != null) onPick(pp); };
-                m.Items.Add(it);
-            }
-            m.MinimumSize = new Size(UiScale.S(150), 0);
-            return m;
-        }
-
-        // 点一下「板载」格子，弹出档位选择
-        private void ShowProfileMenu(int rowIndex)
-        {
-            DataGridViewRow row = _grid.Rows[rowIndex];
-            int cur = ProfileIndex(row.Cells[2].Value);
-            ContextMenuStrip m = ProfileMenu(cur, delegate(int p)
-            {
-                row.Cells[2].Value = ProfileText(p);
-                _grid.InvalidateRow(rowIndex);
-            });
-            Rectangle cell = _grid.GetCellDisplayRectangle(2, rowIndex, false);
-            m.Show(_grid, new Point(cell.Left, cell.Bottom));
-        }
-
         public Settings Result
         {
             get
             {
                 Settings s = new Settings();
-                s.DefaultProfile = _defaultProfile;
-                s.SideLight = _chkSideLight.Checked;
-                s.SideColors = _sideColors;
-                s.SideBrightness = _sideBrightness;
+                ApplyLiveTo(s);
+
                 for (int i = 0; i < _current.Count; i++)
                 {
                     if (string.IsNullOrEmpty(_current[i].Exe)) continue;
@@ -476,250 +457,32 @@ namespace Neon75ExtremeAutoProfile
 
         public bool WantAutoStart
         {
-            get { return _chkAutoStart.Checked; }
+            get { return _chkAutoStart != null && _chkAutoStart.Checked; }
         }
 
-        private void Collect()
+        // 定时器是自己 new 出来的，不在任何容器里，窗口关了不会自动释放；
+        // 而 Tick 又持有 this，会把这个窗体一起拴住不回收。
+        protected override void Dispose(bool disposing)
         {
-            _current.Clear();
-            for (int i = 0; i < _grid.Rows.Count; i++)
+            if (disposing)
             {
-                DataGridViewRow row = _grid.Rows[i];
-                if (row.IsNewRow) continue;
-                object nameVal = row.Cells[0].Value;
-                object exeVal = row.Cells[1].Value;
-                object profVal = row.Cells[2].Value;
-                string exe = Settings.NormalizeExe(exeVal == null ? "" : exeVal.ToString());
-                if (exe.Length == 0) continue;
-                AppEntry e = new AppEntry();
-                e.Exe = exe;
-                e.Name = nameVal == null ? "" : nameVal.ToString().Trim();
-                e.Profile = ProfileIndex(profVal);
-                _current.Add(e);
-            }
-        }
-
-        private void DeleteSelected()
-        {
-            List<DataGridViewRow> rows = new List<DataGridViewRow>();
-            foreach (DataGridViewRow r in _grid.SelectedRows) rows.Add(r);
-            for (int i = 0; i < rows.Count; i++)
-            {
-                if (!rows[i].IsNewRow) _grid.Rows.Remove(rows[i]);
-            }
-        }
-
-        private HashSet<string> ExistingExes()
-        {
-            HashSet<string> set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < _grid.Rows.Count; i++)
-            {
-                DataGridViewRow row = _grid.Rows[i];
-                if (row.IsNewRow) continue;
-                object v = row.Cells[1].Value;
-                if (v != null) set.Add(Settings.NormalizeExe(v.ToString()));
-            }
-            return set;
-        }
-
-        private void AppendEntries(List<AppEntry> list, string source, HashSet<string> seenNames)
-        {
-            int added = 0;
-            HashSet<string> existing = ExistingExes();
-            int defProfile = -1;   // 扫出来的一律先设成"不切换"，由用户自己选档
-            for (int i = 0; i < list.Count; i++)
-            {
-                AppEntry e = list[i];
-                if (existing.Contains(e.Exe)) continue;
-                int idx = _grid.Rows.Add();
-                _grid.Rows[idx].Cells[0].Value = e.Name;
-                _grid.Rows[idx].Cells[1].Value = e.Exe;
-                _grid.Rows[idx].Cells[2].Value = ProfileText(defProfile);
-                existing.Add(e.Exe);
-                added++;
-            }
-            MessageBox.Show(this, source + "：新增 " + added + " 个条目。", "扫描完成",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-        }
-
-        private void AddScanned(List<AppEntry> list, string source)
-        {
-            if (list.Count == 0)
-            {
-                MessageBox.Show(this, "没扫描到" + source + "游戏。", "扫描完成",
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-            AppendEntries(list, source, null);
-        }
-
-        private sealed class ProcItem
-        {
-            public string Exe = "";
-            public string Title = "";
-            public override string ToString()
-            {
-                if (string.IsNullOrEmpty(Title)) return Exe;
-                return Title + "    (" + Exe + ")";
-            }
-        }
-
-        private void PickRunning()
-        {
-            List<ProcItem> all = new List<ProcItem>();
-            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (Process p in Process.GetProcesses())
-            {
-                try
+                if (_headTimer != null)
                 {
-                    if (p.MainWindowHandle == IntPtr.Zero) continue;
-                    if (string.Equals(p.ProcessName, Process.GetCurrentProcess().ProcessName, StringComparison.OrdinalIgnoreCase)) continue;
-                    string exe = Settings.NormalizeExe(p.ProcessName);
-                    if (exe.Length == 0 || !seen.Add(exe)) continue;
-                    string title = p.MainWindowTitle;
-                    if (title == null) title = "";
-                    if (title.Length > 70) title = title.Substring(0, 70);
-                    ProcItem it = new ProcItem();
-                    it.Exe = exe;
-                    it.Title = title;
-                    all.Add(it);
+                    try { _headTimer.Stop(); _headTimer.Dispose(); } catch { }
+                    _headTimer = null;
                 }
-                catch { }
-            }
-            if (all.Count == 0)
-            {
-                MessageBox.Show(this, "当前没有带窗口的进程。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-            all.Sort(delegate (ProcItem a, ProcItem b) { return string.Compare(a.Exe, b.Exe, StringComparison.OrdinalIgnoreCase); });
-
-            HashSet<string> existing = ExistingExes();
-            List<ProcItem> result = new List<ProcItem>();
-
-            using (Form f = new Form())
-            {
-                f.Text = "从运行中的程序里挑";
-                f.FormBorderStyle = FormBorderStyle.FixedDialog;
-                f.StartPosition = FormStartPosition.CenterParent;
-                f.MinimizeBox = false;
-                f.MaximizeBox = false;
-                f.ClientSize = new Size(460, 430);
-                f.Font = new Font("Microsoft YaHei UI", 9f);
-
-                Label tip = new Label();
-                tip.Text = "只加你选中的（Ctrl / Shift 多选，双击直接加）：";
-                tip.Location = new Point(12, 10);
-                tip.Size = new Size(436, 20);
-
-                TextBox filter = new TextBox();
-                filter.Location = new Point(12, 34);
-                filter.Size = new Size(436, 24);
-                filter.ForeColor = Color.Gray;
-                filter.Text = "筛选：输入游戏或应用名 / 进程名…";
-
-                ListBox lb = new ListBox();
-                lb.Location = new Point(12, 64);
-                lb.Size = new Size(436, 310);
-                lb.IntegralHeight = false;
-                lb.SelectionMode = SelectionMode.MultiExtended;
-
-                for (int i = 0; i < all.Count; i++) lb.Items.Add(all[i]);
-
-                Button ok = new Button();
-                ok.Text = "添加选中";
-                ok.Location = new Point(268, 384);
-                ok.Size = new Size(90, 30);
-                ok.DialogResult = DialogResult.OK;
-
-                Button cancel = new Button();
-                cancel.Text = "取消";
-                cancel.Location = new Point(364, 384);
-                cancel.Size = new Size(84, 30);
-                cancel.DialogResult = DialogResult.Cancel;
-
-                // 筛选框：有输入就按内容过滤，取消焦点时恢复提示文字
-                bool placeholder = true;
-                filter.GotFocus += delegate
+                if (_shotTimer != null)
                 {
-                    if (placeholder) { placeholder = false; filter.Text = ""; filter.ForeColor = Color.Black; }
-                };
-                filter.LostFocus += delegate
+                    try { _shotTimer.Stop(); _shotTimer.Dispose(); } catch { }
+                    _shotTimer = null;
+                }
+                foreach (var st in _selfTestTimers)
                 {
-                    if (filter.Text.Length == 0) { placeholder = true; filter.Text = "筛选：输入游戏或应用名 / 进程名…"; filter.ForeColor = Color.Gray; }
-                };
-                filter.TextChanged += delegate
-                {
-                    if (placeholder) return;
-                    string q = filter.Text.Trim();
-                    lb.BeginUpdate();
-                    lb.Items.Clear();
-                    for (int i = 0; i < all.Count; i++)
-                    {
-                        if (q.Length == 0
-                            || all[i].Exe.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0
-                            || all[i].Title.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
-                            lb.Items.Add(all[i]);
-                    }
-                    lb.EndUpdate();
-                };
-
-                lb.DoubleClick += delegate
-                {
-                    if (lb.SelectedItem == null) return;
-                    result.Add((ProcItem)lb.SelectedItem);
-                    f.DialogResult = DialogResult.OK;
-                    f.Close();
-                };
-
-                f.Controls.Add(tip);
-                f.Controls.Add(filter);
-                f.Controls.Add(lb);
-                f.Controls.Add(ok);
-                f.Controls.Add(cancel);
-                f.AcceptButton = ok;
-                f.CancelButton = cancel;
-                UiScale.Apply(f);
-                f.ClientSize = new Size(UiScale.S(460), UiScale.S(430));
-
-                if (f.ShowDialog(this) != DialogResult.OK) return;
-                for (int i = 0; i < lb.SelectedItems.Count; i++) result.Add((ProcItem)lb.SelectedItems[i]);
+                    try { st.Stop(); st.Dispose(); } catch { }
+                }
+                _selfTestTimers.Clear();
             }
-
-            if (result.Count == 0) return;
-
-            int prof = -1;   // 新加进来的先"不切换"，由用户自己选
-            int added = 0;
-            for (int i = 0; i < result.Count; i++)
-            {
-                if (existing.Contains(result[i].Exe)) continue;
-                int idx = _grid.Rows.Add();
-                _grid.Rows[idx].Cells[0].Value = result[i].Title.Length > 0 ? result[i].Title : result[i].Exe;
-                _grid.Rows[idx].Cells[1].Value = result[i].Exe;
-                _grid.Rows[idx].Cells[2].Value = ProfileText(prof);
-                existing.Add(result[i].Exe);
-                added++;
-            }
-            if (added == 0)
-                MessageBox.Show(this, "选中的程序都已在列表里了。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
-        }
-
-        private void AddByBrowse()
-        {
-            OpenFileDialog dlg = new OpenFileDialog();
-            dlg.Filter = "程序 (*.exe)|*.exe";
-            dlg.Multiselect = true;
-            dlg.Title = "选择游戏或应用";
-            if (dlg.ShowDialog(this) != DialogResult.OK) return;
-            List<AppEntry> list = new List<AppEntry>();
-            for (int i = 0; i < dlg.FileNames.Length; i++)
-            {
-                AppEntry e = new AppEntry();
-                e.Exe = Settings.NormalizeExe(Path.GetFileName(dlg.FileNames[i]));
-                e.Name = Path.GetFileNameWithoutExtension(dlg.FileNames[i]);
-                list.Add(e);
-            }
-            AppendEntries(list, "手动选择", null);
+            base.Dispose(disposing);
         }
     }
-
 }

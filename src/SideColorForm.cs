@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -12,7 +12,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
-namespace Neon75ExtremeAutoProfile
+namespace Neon75ExtremeTool
 {    // ============================ 侧灯颜色设置 ============================
     // 灯和屏幕永远有色差（廉价 RGB LED + PWM），所以这里不追求"数值对"，
     // 而是挑完颜色立刻写到键盘上，让你盯着灯调到"看着对"为止。
@@ -34,16 +34,7 @@ namespace Neon75ExtremeAutoProfile
             _preview = preview;
             _brightness = brightness < 1 ? 1 : (brightness > 4 ? 4 : brightness);
 
-            Text = "侧灯颜色（板载1-4）";
-            Font = new Font("Microsoft YaHei UI", 9f);
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            StartPosition = FormStartPosition.CenterParent;
-            MaximizeBox = false;
-            MinimizeBox = false;
-            ShowInTaskbar = false;
-            BackColor = Theme.Bg;
-            ClientSize = new Size(UiScale.S(392), UiScale.S(306));
-
+            SetupWindow();
             for (int i = 0; i < 4; i++) _colors[i] = (current != null && current.Length > i) ? current[i] : Color.White;
 
             Label tip = new Label();
@@ -53,6 +44,27 @@ namespace Neon75ExtremeAutoProfile
             tip.Location = new Point(UiScale.S(18), UiScale.S(14));
             Controls.Add(tip);
 
+            BuildRows();
+            BuildBrightness();
+            BuildButtons();
+        }
+
+        private void SetupWindow()
+        {
+            Text = "侧灯颜色（板载1-4）";
+            Font = new Font("Microsoft YaHei UI", 9f);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterParent;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            BackColor = Theme.Bg;
+            ClientSize = new Size(UiScale.S(392), UiScale.S(306));
+        }
+
+        // 四行色块：档名 / 色块 / 色值 / 选择颜色 / 试色
+        private void BuildRows()
+        {
             for (int i = 0; i < 4; i++)
             {
                 int idx = i;
@@ -97,10 +109,11 @@ namespace Neon75ExtremeAutoProfile
                 test.Click += delegate { Preview(idx, true); };
                 Controls.Add(test);
             }
+        }
 
-            // 亮度档在下方单独一行，1 最暗 4 最亮，改了立刻试灯
-
-            // 亮度档：直写固件自带的亮度字节（1 最暗 ~ 4 最亮），不是按颜色比例压暗
+        // 亮度档：直写固件自带的亮度字节（1 最暗 ~ 4 最亮），不是按颜色比例压暗
+        private void BuildBrightness()
+        {
             Label blb = new Label();
             blb.Text = "侧灯亮度";
             blb.AutoSize = true;
@@ -125,7 +138,10 @@ namespace Neon75ExtremeAutoProfile
                 };
                 Controls.Add(rb);
             }
+        }
 
+        private void BuildButtons()
+        {
             FlatButton ok = new FlatButton();
             ok.Text = "确定";
             ok.Primary = true;
