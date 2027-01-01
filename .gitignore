@@ -1,12 +1,21 @@
 # 编译产物
 dist/
+src/bin/
+src/obj/
+.build/
 *.exe
 *.pdb
 *.log
+*.bak*
 
 # 运行时生成 / 个人配置
 settings.ini
 run.log
+.lamp-snapshot
+autostart-backup.txt
+scan_test.txt
+tools/icon_preview*.png
+tools/v3_*.png
 
 # 编辑器
 .vs/

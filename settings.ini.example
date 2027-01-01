@@ -1,11 +1,14 @@
-# 霓虹超竞版 板载自动切换 —— 配置文件（也可以用托盘里"设置"界面改）
+# 霓虹超竞版 · 全部设置（自动切换板载 + 增强音乐律动）的默认值
 # 0 = 板载配置1，1 = 板载配置2，2 = 板载配置3，3 = 板载配置4，-1 = 不切换
-# 行格式：进程名=板载编号|显示名称
-# 下面这些是发给别人的默认值：什么都不做，等你配了规则才开始工作
 default=-1
-sidelight=0
+sidelight=1
 sidebright=4
 sidecolor1=57,197,187
 sidecolor2=255,0,0
 sidecolor3=108,255,0
 sidecolor4=170,60,255
+cover=0
+coverrhythm=1
+coverlum=4
+rhythmbalance=1
+coverdevice=auto
